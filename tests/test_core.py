@@ -363,3 +363,66 @@ def test_client_stop_while_still_connecting_returns_quickly():
     elapsed = asyncio.run(scenario())
     assert elapsed < 2.0
     assert [s for s, _ in statuses] == ["connecting", "stopped"]
+
+
+def test_client_reconfigure_reconnects_with_new_settings_immediately():
+    """翻译进行中改了术语表和音色：马上用新设置重连，服务器第二次收到的配置必须是新的。"""
+    server = FakeServer()
+    events, statuses = [], []
+    timing = {}
+
+    async def scenario():
+        async with serve(server.handler, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            cfg = base_cfg(endpoint_override=f"ws://127.0.0.1:{port}/rt", glossary=[["冰丝", "ice silk"]],
+                           voice_mode="preset", voice_preset="Tina")
+            client = TranslatorClient(cfg, lambda *e: events.append(e), lambda s, m: statuses.append((s, m)))
+            task = asyncio.create_task(client.run())
+
+            async def wait_for(predicate):
+                for _ in range(200):
+                    if predicate():
+                        return
+                    await asyncio.sleep(0.02)
+                raise AssertionError(f"timed out: {statuses}")
+
+            await wait_for(lambda: ("live", "翻译中") in statuses)
+            new_cfg = dict(cfg, glossary=[["冰丝", "cooling silk"], ["加绒", "fleece-lined"]],
+                           voice_mode="voice_id", voice_id="my-voice-1")
+            started = time.time()
+            client.reconfigure(new_cfg)
+            await wait_for(lambda: [s for s, _ in statuses].count("live") == 2)
+            timing["elapsed"] = time.time() - started
+            client.stop()
+            await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(scenario())
+    assert server.connections == 2
+    first, second = (s["session"] for s in server.setups)
+    assert first["translation"]["corpus"]["phrases"] == {"冰丝": "ice silk"} and first["voice"] == "Tina"
+    assert second["translation"]["corpus"]["phrases"] == {"冰丝": "cooling silk", "加绒": "fleece-lined"}
+    assert second["voice"] == "my-voice-1" and second["voice_clone_options"] == {"frequency": "never"}
+    assert ("connecting", "正在应用新设置…") in statuses
+    assert timing["elapsed"] < 1.5  # 不走断线重连的等待时间
+    assert server.finished == 2  # 旧会话和新会话都是正常结束的
+
+
+def test_client_reconfigure_to_invalid_settings_reports_clearly():
+    server = FakeServer()
+    statuses = []
+
+    async def scenario():
+        async with serve(server.handler, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            cfg = base_cfg(endpoint_override=f"ws://127.0.0.1:{port}/rt")
+            client = TranslatorClient(cfg, lambda *e: None, lambda s, m: statuses.append((s, m)))
+            task = asyncio.create_task(client.run())
+            for _ in range(200):
+                if ("live", "翻译中") in statuses:
+                    break
+                await asyncio.sleep(0.02)
+            client.reconfigure(dict(cfg, api_key=""))
+            await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(scenario())
+    assert statuses[-1] == ("fatal", "还没有填写 API Key，请到「设置」里填写。")

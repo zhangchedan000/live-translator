@@ -239,6 +239,15 @@ class CommentPipeline:
             except RuntimeError:
                 pass
 
+    def update_cfg(self, cfg: dict) -> None:
+        """换用新的 Key / 模型 / 术语表，不断开弹幕连接。"""
+        self.cfg = cfg
+        self.translator.cfg = cfg
+        self.translator.enabled = bool((cfg.get("api_key") or "").strip())
+        self.translator._extras = True
+        self._gave_up = not self.translator.enabled
+        self._warned = ""
+
     async def run(self) -> None:
         self._loop = asyncio.get_running_loop()
         self._queue = asyncio.Queue()

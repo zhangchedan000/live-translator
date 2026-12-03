@@ -34,6 +34,8 @@ class TranslatorClient:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._queue: asyncio.Queue[bytes] | None = None
         self._stop: asyncio.Event | None = None
+        self._reconfigure: asyncio.Event | None = None
+        self._end: asyncio.Event | None = None
         self._live = False
         self._backoff = 1.0
 
@@ -57,6 +59,17 @@ class TranslatorClient:
         except RuntimeError:
             pass
 
+    def reconfigure(self, cfg: dict) -> None:
+        """换一份新设置并立刻重连，让术语表、音色等修改马上生效。"""
+        self.cfg = dict(cfg)
+        loop, event = self._loop, self._reconfigure
+        if loop is None or event is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            pass
+
     # ---- 内部 ----
     def _enqueue(self, pcm16: bytes) -> None:
         q = self._queue
@@ -70,19 +83,21 @@ class TranslatorClient:
         self._loop = asyncio.get_running_loop()
         self._queue = asyncio.Queue()
         self._stop = asyncio.Event()
+        self._reconfigure = asyncio.Event()
         self._backoff = 1.0
-        try:
-            url = protocol.build_url(self.cfg)
-            headers = protocol.build_headers(self.cfg)
-            setup = json.dumps(protocol.build_session_update(self.cfg), ensure_ascii=False)
-        except protocol.ConfigError as exc:
-            self.on_status("fatal", str(exc))
-            return
 
-        first = True
+        state, note = "connecting", "正在连接翻译服务…"
         while not self._stop.is_set():
-            self.on_status("connecting" if first else "reconnecting", "正在连接翻译服务…")
-            first = False
+            # 每次连接前都按最新设置重新生成，这样改了设置再重连就一定生效
+            try:
+                url = protocol.build_url(self.cfg)
+                headers = protocol.build_headers(self.cfg)
+                setup = json.dumps(protocol.build_session_update(self.cfg), ensure_ascii=False)
+            except protocol.ConfigError as exc:
+                self.on_status("fatal", str(exc))
+                return
+            self.on_status(state, note)
+            state, note = "reconnecting", "正在连接翻译服务…"
             reason = ""
             try:
                 await self._session(url, headers, setup)
@@ -116,25 +131,38 @@ class TranslatorClient:
 
             if self._stop.is_set():
                 break
+            if self._reconfigure.is_set():
+                # 用户改了设置：不等待，马上用新设置重连
+                self._reconfigure.clear()
+                self._backoff = 1.0
+                state, note = "connecting", "正在应用新设置…"
+                continue
             delay = self._backoff
             self._backoff = min(delay * 2, 15.0)
             self.on_status("reconnecting", f"{reason}，{delay:.0f} 秒后自动重连…")
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=delay)
-            except asyncio.TimeoutError:
-                pass
+            waiters = [asyncio.create_task(self._stop.wait()), asyncio.create_task(self._reconfigure.wait())]
+            await asyncio.wait(waiters, timeout=delay, return_when=asyncio.FIRST_COMPLETED)
+            for waiter in waiters:
+                waiter.cancel()
+            if self._reconfigure.is_set():
+                self._reconfigure.clear()
+                self._backoff = 1.0
+                state, note = "connecting", "正在应用新设置…"
 
         self.on_status("stopped", "已停止")
 
     async def _session(self, url: str, headers: dict, setup: str) -> None:
-        """连接一次并一直翻译到断开。点「停止」时，即使还卡在连接阶段也能马上退出。"""
-        assert self._stop is not None
+        """连接一次并一直翻译到断开。点「停止」或改了设置时，即使还卡在连接阶段也能马上退出。"""
+        assert self._stop is not None and self._reconfigure is not None
+        self._end = asyncio.Event()
         work = asyncio.create_task(self._connect_and_pump(url, headers, setup))
         stop = asyncio.create_task(self._stop.wait())
+        reconfigure = asyncio.create_task(self._reconfigure.wait())
         try:
-            await asyncio.wait({work, stop}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({work, stop, reconfigure}, return_when=asyncio.FIRST_COMPLETED)
             if not work.done():
                 # 已经在翻译：给它几秒钟正常结束会话；还在连接：直接取消
+                self._end.set()
                 if self._live:
                     await asyncio.wait({work}, timeout=5)
                 if not work.done():
@@ -142,10 +170,11 @@ class TranslatorClient:
             try:
                 await work
             except asyncio.CancelledError:
-                if not self._stop.is_set():
+                if not (self._stop.is_set() or self._reconfigure.is_set()):
                     raise
         finally:
             stop.cancel()
+            reconfigure.cancel()
 
     async def _connect_and_pump(self, url: str, headers: dict, setup: str) -> None:
         async with connect(
@@ -195,7 +224,7 @@ class TranslatorClient:
     async def _pump(self, ws) -> None:
         sender = asyncio.create_task(self._sender(ws))
         receiver = asyncio.create_task(self._receiver(ws))
-        stopper = asyncio.create_task(self._stop.wait())
+        stopper = asyncio.create_task(self._end.wait())
         done, _ = await asyncio.wait({sender, receiver, stopper}, return_when=asyncio.FIRST_COMPLETED)
 
         if stopper in done:

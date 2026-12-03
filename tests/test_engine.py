@@ -161,3 +161,30 @@ def test_engine_reports_missing_microphone(monkeypatch, tmp_path):
         time.sleep(0.01)
     engine.wait(5)
     assert statuses and statuses[-1][0] == "fatal" and "麦克风" in statuses[-1][1]
+
+
+def test_volume_slider_takes_effect_on_the_next_audio_chunk():
+    class Recorder:
+        def __init__(self):
+            self.peak = 0.0
+
+        def push(self, mono):
+            self.peak = float(np.max(np.abs(mono)))
+
+    engine = Engine()
+    recorder = Recorder()
+    engine._players = [(recorder, audio.Resampler(24000, 24000), None)]
+    on_event = engine._on_event_factory()
+    chunk = (np.full(240, 8000, dtype="<i2")).tobytes()
+
+    on_event("audio", chunk)
+    assert abs(recorder.peak - 8000 / 32768) < 1e-3
+    engine.set_gain(2.0)
+    on_event("audio", chunk)
+    assert abs(recorder.peak - 16000 / 32768) < 1e-3
+    engine.set_gain(0.5)
+    on_event("audio", chunk)
+    assert abs(recorder.peak - 4000 / 32768) < 1e-3
+    engine.set_gain(10.0)  # 放大过头时削顶，不会爆音溢出
+    on_event("audio", chunk)
+    assert recorder.peak <= 1.0

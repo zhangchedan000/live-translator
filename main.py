@@ -16,10 +16,11 @@ def selftest(report_path: str) -> int:
     try:
         from PySide6.QtWidgets import QApplication
 
-        from live_translator import VERSION, audio, protocol
+        from live_translator import VERSION, audio, protocol, theme
         from live_translator.ui import MainWindow
 
         app = QApplication(sys.argv[:1])
+        theme.apply(app)
         window = MainWindow()
         window.show()
         app.processEvents()
@@ -56,9 +57,11 @@ def main() -> int:
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     app = QApplication(sys.argv)
-    app.setStyle("Fusion")
     try:
+        from live_translator import theme
         from live_translator.ui import MainWindow
+
+        theme.apply(app)
 
         window = MainWindow()
     except Exception:

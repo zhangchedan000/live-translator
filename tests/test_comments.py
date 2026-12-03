@@ -243,3 +243,35 @@ def test_tiktok_source_rejects_empty_username_and_stops_early():
 
     asyncio.run(go())
     assert statuses[0][0] == "fatal" and statuses[-1] == ("stopped", "弹幕已停止")
+
+
+def test_pipeline_update_cfg_takes_effect_without_reconnecting():
+    """弹幕连接着的时候才填上 API Key：不用断开，后面的评论就开始翻译。"""
+    llm = FakeLLM()
+    emitted, statuses = [], []
+    source = FakeSource([])
+
+    async def go():
+        no_key = cfg(api_key="")
+        pipeline = comments.CommentPipeline(no_key, source, emitted.append, lambda s, m: statuses.append((s, m)),
+                                            translator=llm.translator(no_key))
+        task = asyncio.create_task(pipeline.run())
+        await asyncio.sleep(0.1)
+        pipeline._on_item("comment", "Mike", "how much is it")
+        await asyncio.sleep(0.1)
+        pipeline.update_cfg(cfg(glossary=[["加绒", "fleece"]], text_model="my-model"))
+        pipeline._on_item("comment", "Anna", "is it fleece inside")
+        for _ in range(100):
+            if len(emitted) == 2:
+                break
+            await asyncio.sleep(0.02)
+        pipeline.stop()
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(go())
+    assert [e["translated"] for e in emitted] == [False, True]
+    assert len(llm.requests) == 1
+    body = llm.requests[0][1]
+    assert body["model"] == "my-model"
+    assert json.loads(body["messages"][1]["content"])["glossary"] == {"fleece": "加绒"}
+    assert len(source.script) == 0 and statuses[0] == ("warning", statuses[0][1])  # 来源没有被重启过

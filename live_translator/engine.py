@@ -28,6 +28,7 @@ class Engine(QObject):
         self._passthrough = False
         self._partials: dict[tuple[str, str], str] = {}
         self._players: list = []
+        self._gain = 1.0
         self._log = None
 
     # ---- 界面调用 ----
@@ -49,6 +50,19 @@ class Engine(QObject):
     def wait(self, timeout: float = 5.0) -> None:
         if self._thread is not None:
             self._thread.join(timeout)
+
+    def set_gain(self, gain: float) -> None:
+        """英文音量，拖动滑块时立即生效。"""
+        self._gain = max(0.0, float(gain))
+
+    def reconfigure(self, cfg: dict) -> bool:
+        """翻译进行中修改了术语表 / 音色 / 账号设置：用新设置重连（约一两秒）。"""
+        self.set_gain(cfg.get("output_gain", 1.0) or 1.0)
+        client = self._client
+        if client is None:
+            return False
+        client.reconfigure(cfg)
+        return True
 
     def set_passthrough(self, on: bool) -> None:
         """原声直通：暂停翻译，把麦克风原声直接送到输出。"""
@@ -87,8 +101,8 @@ class Engine(QObject):
                 )
 
             to_model = audio.Resampler(mic["rate"], protocol.INPUT_RATE)
-            gain = float(cfg.get("output_gain", 1.0) or 1.0)
-            client = TranslatorClient(cfg, self._on_event_factory(gain), self._on_status)
+            self.set_gain(cfg.get("output_gain", 1.0) or 1.0)
+            client = TranslatorClient(cfg, self._on_event_factory(), self._on_status)
             self._client = client
             self._open_log()
             meter = {"n": 0}
@@ -125,12 +139,13 @@ class Engine(QObject):
         if state in ("reconnecting", "fatal"):
             self._write_log("状态", message)
 
-    def _on_event_factory(self, gain: float):
+    def _on_event_factory(self):
         def on_event(kind: str, *args) -> None:
             if kind == "audio":
                 if self._passthrough:
                     return
                 pcm = np.frombuffer(args[0][: len(args[0]) // 2 * 2], dtype="<i2").astype(np.float32) / 32768.0
+                gain = self._gain
                 if gain != 1.0:
                     pcm = np.clip(pcm * gain, -1.0, 1.0)
                 for player, from_model, _ in self._players:
@@ -216,6 +231,12 @@ class CommentEngine(QObject):
         pipeline = self._pipeline
         if pipeline is not None:
             pipeline.stop()
+
+    def update_cfg(self, cfg: dict) -> None:
+        """弹幕连接不用断开，直接换用新的 Key / 模型 / 术语表，下一批弹幕就生效。"""
+        pipeline = self._pipeline
+        if pipeline is not None:
+            pipeline.update_cfg(dict(cfg))
 
     def wait(self, timeout: float = 5.0) -> None:
         if self._thread is not None:
