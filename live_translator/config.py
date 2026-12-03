@@ -1,0 +1,87 @@
+"""设置的读取与保存。所有设置只存在本机，不会上传到任何地方。"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+from pathlib import Path
+
+from . import APP_NAME
+
+DEFAULTS: dict = {
+    # 账号
+    "api_key": "",
+    "workspace_id": "",
+    "region": "singapore",  # singapore / beijing
+    "model": "qwen3.8-livetranslate-flash-realtime",
+    "endpoint_override": "",  # 一般留空
+    # 翻译
+    "target_language": "en",
+    "glossary": [],  # [[中文, English], ...]
+    # 音色
+    "voice_mode": "clone_once",  # clone_once / preset / voice_id
+    "voice_preset": "Tina",
+    "voice_id": "",
+    # 设备（按名字保存）
+    "input_device": "",
+    "output_device": "",
+    "monitor_device": "",
+    "output_gain": 1.0,
+}
+
+
+def config_dir() -> Path:
+    base = os.environ.get("APPDATA")
+    root = Path(base) if base else Path.home() / ".config"
+    return root / APP_NAME
+
+
+def config_path() -> Path:
+    return config_dir() / "config.json"
+
+
+def log_dir() -> Path:
+    return Path.home() / "Documents" / APP_NAME / "logs"
+
+
+def load(path: Path | None = None) -> dict:
+    cfg = copy.deepcopy(DEFAULTS)
+    p = path or config_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            for key in DEFAULTS:
+                if key in data and isinstance(data[key], type(DEFAULTS[key])):
+                    cfg[key] = data[key]
+    except FileNotFoundError:
+        pass
+    except Exception:
+        # 文件损坏时用默认设置，不让软件打不开
+        pass
+    cfg["glossary"] = clean_glossary(cfg["glossary"])
+    return cfg
+
+
+def save(cfg: dict, path: Path | None = None) -> None:
+    p = path or config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = {key: cfg.get(key, DEFAULTS[key]) for key in DEFAULTS}
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+
+
+def clean_glossary(rows) -> list[list[str]]:
+    """去掉空行和重复项，保证每行都是 [原文, 译文]。"""
+    out: list[list[str]] = []
+    seen: set[str] = set()
+    for row in rows or []:
+        if not isinstance(row, (list, tuple)) or len(row) < 2:
+            continue
+        src, dst = str(row[0]).strip(), str(row[1]).strip()
+        if not src or not dst or src in seen:
+            continue
+        seen.add(src)
+        out.append([src, dst])
+    return out

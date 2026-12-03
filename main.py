@@ -1,0 +1,64 @@
+"""程序入口。"""
+
+from __future__ import annotations
+
+import os
+import sys
+import traceback
+
+
+def selftest(report_path: str) -> int:
+    """打包后的自检：确认界面和声卡组件都能正常加载。构建流程会调用它。"""
+    if sys.platform != "win32":
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    lines: list[str] = []
+    code = 0
+    try:
+        from PySide6.QtWidgets import QApplication
+
+        from live_translator import VERSION, audio, protocol
+        from live_translator.ui import MainWindow
+
+        app = QApplication(sys.argv[:1])
+        window = MainWindow()
+        window.show()
+        app.processEvents()
+        inputs, outputs = audio.list_devices()
+        lines.append(f"version={VERSION}")
+        lines.append(f"sounddevice_loaded={audio.sd is not None} {audio.SD_ERROR}")
+        lines.append(f"inputs={len(inputs)} outputs={len(outputs)}")
+        lines.append(f"tabs={window.tabs.count()}")
+        lines.append("url=" + protocol.build_url({"workspace_id": "ws", "region": "singapore", "model": "m"}))
+        if audio.sd is None:
+            code = 2
+        window.close()
+    except Exception:
+        lines.append(traceback.format_exc())
+        code = 1
+    lines.append(f"exit={code}")
+    with open(report_path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return code
+
+
+def main() -> int:
+    if len(sys.argv) >= 3 and sys.argv[1] == "--selftest":
+        return selftest(sys.argv[2])
+
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    try:
+        from live_translator.ui import MainWindow
+
+        window = MainWindow()
+    except Exception:
+        QMessageBox.critical(None, "直播同传", "启动失败：\n" + traceback.format_exc())
+        return 1
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

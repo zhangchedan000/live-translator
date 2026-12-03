@@ -1,0 +1,188 @@
+"""把声卡和翻译连接串起来，并用信号通知界面。"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import threading
+
+import numpy as np
+from PySide6.QtCore import QObject, Signal
+
+from . import audio, config, protocol
+from .client import TranslatorClient
+
+
+class Engine(QObject):
+    # 状态：idle / connecting / live / reconnecting / stopped / fatal
+    status = Signal(str, str)
+    # (哪一边: "src" 原文 / "tgt" 译文, 文字, 是否已定稿)
+    text = Signal(str, str, bool)
+    level = Signal(float)
+    notice = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._thread: threading.Thread | None = None
+        self._client: TranslatorClient | None = None
+        self._passthrough = False
+        self._partials: dict[tuple[str, str], str] = {}
+        self._players: list = []
+        self._log = None
+
+    # ---- 界面调用 ----
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self, cfg: dict) -> None:
+        if self.is_running():
+            return
+        self._partials.clear()
+        self._thread = threading.Thread(target=self._run, args=(dict(cfg),), daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        client = self._client
+        if client is not None:
+            client.stop()
+
+    def wait(self, timeout: float = 5.0) -> None:
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def set_passthrough(self, on: bool) -> None:
+        """原声直通：暂停翻译，把麦克风原声直接送到输出。"""
+        self._passthrough = bool(on)
+        if on:
+            for player, _, _ in list(self._players):
+                player.clear()
+
+    # ---- 工作线程 ----
+    def _run(self, cfg: dict) -> None:
+        capture = None
+        self._players = []
+        try:
+            inputs, outputs = audio.list_devices()
+            mic = audio.find_device(inputs, cfg.get("input_device", ""))
+            out = audio.find_device(outputs, cfg.get("output_device", ""))
+            if mic is None:
+                raise audio.AudioError("找不到麦克风。请检查设备是否接好，然后点「刷新设备」重新选择。")
+            if out is None:
+                raise audio.AudioError("找不到输出设备。请点「刷新设备」重新选择。")
+
+            targets = [out]
+            monitor_name = cfg.get("monitor_device", "")
+            if monitor_name and monitor_name != out["name"]:
+                monitor = audio.find_device(outputs, monitor_name)
+                if monitor is not None:
+                    targets.append(monitor)
+            for dev in targets:
+                player = audio.Player(dev)
+                self._players.append(
+                    (
+                        player,
+                        audio.Resampler(protocol.OUTPUT_RATE, player.rate),  # 译音 → 设备
+                        audio.Resampler(mic["rate"], player.rate),  # 原声直通 → 设备
+                    )
+                )
+
+            to_model = audio.Resampler(mic["rate"], protocol.INPUT_RATE)
+            gain = float(cfg.get("output_gain", 1.0) or 1.0)
+            client = TranslatorClient(cfg, self._on_event_factory(gain), self._on_status)
+            self._client = client
+            self._open_log()
+            meter = {"n": 0}
+
+            def on_audio(mono: np.ndarray) -> None:
+                meter["n"] += 1
+                if meter["n"] % 3 == 0:
+                    self.level.emit(float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0)
+                if self._passthrough:
+                    for player, _, direct in self._players:
+                        player.push(direct.process(mono))
+                    return
+                pcm = np.clip(to_model.process(mono), -1.0, 1.0)
+                client.feed((pcm * 32767.0).astype("<i2").tobytes())
+
+            capture = audio.Capture(mic, on_audio)
+            asyncio.run(client.run())
+        except audio.AudioError as exc:
+            self.status.emit("fatal", str(exc))
+        except Exception as exc:  # 兜底：任何意外都告诉用户，而不是悄悄死掉
+            self.status.emit("fatal", f"出现意外错误：{type(exc).__name__}: {exc}")
+        finally:
+            if capture is not None:
+                capture.close()
+            for player, _, _ in self._players:
+                player.close()
+            self._players = []
+            self._client = None
+            self._close_log()
+            self.level.emit(0.0)
+
+    def _on_status(self, state: str, message: str) -> None:
+        self.status.emit(state, message)
+        if state in ("reconnecting", "fatal"):
+            self._write_log("状态", message)
+
+    def _on_event_factory(self, gain: float):
+        def on_event(kind: str, *args) -> None:
+            if kind == "audio":
+                if self._passthrough:
+                    return
+                pcm = np.frombuffer(args[0][: len(args[0]) // 2 * 2], dtype="<i2").astype(np.float32) / 32768.0
+                if gain != 1.0:
+                    pcm = np.clip(pcm * gain, -1.0, 1.0)
+                for player, from_model, _ in self._players:
+                    player.push(from_model.process(pcm))
+            elif kind in ("src_delta", "tgt_delta"):
+                side = kind[:3]
+                key = (side, args[0])
+                self._partials[key] = self._partials.get(key, "") + args[1]
+                self.text.emit(side, self._partials[key], False)
+            elif kind in ("src_partial", "tgt_partial"):
+                side = kind[:3]
+                self._partials[(side, args[0])] = args[1]
+                self.text.emit(side, args[1], False)
+            elif kind in ("src_final", "tgt_final"):
+                side = kind[:3]
+                final = args[1] or self._partials.get((side, args[0]), "")
+                self._partials.pop((side, args[0]), None)
+                if final.strip():
+                    self.text.emit(side, final.strip(), True)
+                    self._write_log("中文" if side == "src" else "英文", final.strip())
+                else:
+                    self.text.emit(side, "", False)
+            elif kind == "error":
+                self.notice.emit(args[0])
+                self._write_log("报错", args[0])
+
+        return on_event
+
+    # ---- 日志 ----
+    def _open_log(self) -> None:
+        try:
+            folder = config.log_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            name = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S") + ".txt"
+            self._log = open(folder / name, "a", encoding="utf-8")
+        except Exception:
+            self._log = None
+
+    def _write_log(self, tag: str, message: str) -> None:
+        log = self._log
+        if log is None:
+            return
+        try:
+            log.write(f"[{dt.datetime.now().strftime('%H:%M:%S')}] {tag}：{message}\n")
+            log.flush()
+        except Exception:
+            pass
+
+    def _close_log(self) -> None:
+        log, self._log = self._log, None
+        if log is not None:
+            try:
+                log.close()
+            except Exception:
+                pass

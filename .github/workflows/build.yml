@@ -1,0 +1,66 @@
+name: 打包 Windows 程序
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 安装依赖
+        run: pip install -r requirements.txt pyinstaller pytest
+
+      - name: 运行测试
+        run: python -m pytest tests -q
+
+      - name: 写入版本号
+        shell: bash
+        run: echo "VERSION = \"v0.1.${{ github.run_number }}\"" > live_translator/_build.py
+
+      - name: 打包
+        run: >
+          pyinstaller --noconfirm --clean --windowed --name LiveTranslator
+          --collect-binaries _sounddevice_data --collect-data _sounddevice_data
+          main.py
+
+      - name: 自检（确认打包后的程序能启动、声卡组件能加载）
+        shell: pwsh
+        run: |
+          $report = Join-Path $PWD "selftest.txt"
+          $p = Start-Process -FilePath "dist\LiveTranslator\LiveTranslator.exe" -ArgumentList "--selftest", "`"$report`"" -Wait -PassThru
+          if (Test-Path $report) { Get-Content $report } else { Write-Host "没有生成自检报告" }
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      - name: 压缩
+        shell: pwsh
+        run: Compress-Archive -Path dist\LiveTranslator -DestinationPath LiveTranslator-win64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiveTranslator-win64
+          path: LiveTranslator-win64.zip
+
+      - name: 发布
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v0.1.${{ github.run_number }}" LiveTranslator-win64.zip \
+            --target "${{ github.sha }}" \
+            --title "直播同传 v0.1.${{ github.run_number }}" \
+            --notes "下载 LiveTranslator-win64.zip，解压后双击 LiveTranslator.exe 运行。使用方法见仓库首页的说明。"

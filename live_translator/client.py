@@ -1,0 +1,220 @@
+"""和千问实时翻译服务之间的长连接：发音频、收译文，断线自动重连。
+
+不依赖界面和声卡，可以单独测试。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Callable
+
+import websockets
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+from . import protocol
+
+# 状态：connecting 连接中 / live 翻译中 / reconnecting 重连中 / stopped 已停止 / fatal 无法继续
+StatusCallback = Callable[[str, str], None]
+EventCallback = Callable[..., None]
+
+MAX_QUEUE_CHUNKS = 150  # 断线时最多缓存约 3 秒声音，再多就丢旧的，避免越积越慢
+
+
+class FatalError(Exception):
+    """重试也没用的错误（密钥错误、设置没填等）。"""
+
+
+class TranslatorClient:
+    def __init__(self, cfg: dict, on_event: EventCallback, on_status: StatusCallback):
+        self.cfg = cfg
+        self.on_event = on_event
+        self.on_status = on_status
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._queue: asyncio.Queue[bytes] | None = None
+        self._stop: asyncio.Event | None = None
+        self._live = False
+
+    # ---- 供其他线程调用 ----
+    def feed(self, pcm16: bytes) -> None:
+        """送入 16kHz 单声道 16 位 PCM。没连上时直接丢弃。"""
+        loop = self._loop
+        if loop is None or not self._live or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._enqueue, pcm16)
+        except RuntimeError:
+            pass
+
+    def stop(self) -> None:
+        loop, stop = self._loop, self._stop
+        if loop is None or stop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(stop.set)
+        except RuntimeError:
+            pass
+
+    # ---- 内部 ----
+    def _enqueue(self, pcm16: bytes) -> None:
+        q = self._queue
+        if q is None:
+            return
+        while q.qsize() >= MAX_QUEUE_CHUNKS:
+            q.get_nowait()
+        q.put_nowait(pcm16)
+
+    async def run(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._queue = asyncio.Queue()
+        self._stop = asyncio.Event()
+        backoff = 1.0
+        try:
+            url = protocol.build_url(self.cfg)
+            headers = protocol.build_headers(self.cfg)
+            setup = json.dumps(protocol.build_session_update(self.cfg), ensure_ascii=False)
+        except protocol.ConfigError as exc:
+            self.on_status("fatal", str(exc))
+            return
+
+        first = True
+        while not self._stop.is_set():
+            self.on_status("connecting" if first else "reconnecting", "正在连接翻译服务…")
+            first = False
+            reason = ""
+            try:
+                async with connect(
+                    url,
+                    additional_headers=headers,
+                    open_timeout=15,
+                    ping_interval=20,
+                    ping_timeout=20,
+                    max_size=None,
+                ) as ws:
+                    await ws.send(setup)
+                    await self._wait_ready(ws)
+                    self._drain()
+                    self._live = True
+                    backoff = 1.0
+                    self.on_status("live", "翻译中")
+                    await self._pump(ws)
+            except FatalError as exc:
+                self._live = False
+                self.on_status("fatal", str(exc))
+                return
+            except InvalidStatus as exc:
+                code = exc.response.status_code
+                if code in (401, 403):
+                    self._live = False
+                    self.on_status(
+                        "fatal",
+                        "连接被拒绝：API Key 无效，或者 Key / Workspace ID 和所选地域不匹配。请到「设置」里检查。",
+                    )
+                    return
+                if code == 404:
+                    self._live = False
+                    self.on_status("fatal", "找不到服务地址：请检查 Workspace ID、地域和模型名称是否正确。")
+                    return
+                reason = f"服务器返回 {code}"
+            except ConnectionClosed as exc:
+                detail = (exc.rcvd.reason if exc.rcvd else "") or ""
+                reason = protocol.explain_error("", detail) if detail else "连接断开"
+            except (OSError, asyncio.TimeoutError, websockets.WebSocketException) as exc:
+                reason = f"网络不通（{type(exc).__name__}）"
+            except _ServerError as exc:
+                reason = str(exc)
+            finally:
+                self._live = False
+
+            if self._stop.is_set():
+                break
+            self.on_status("reconnecting", f"{reason}，{backoff:.0f} 秒后自动重连…")
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=backoff)
+            except asyncio.TimeoutError:
+                pass
+            backoff = min(backoff * 2, 15.0)
+
+        self.on_status("stopped", "已停止")
+
+    def _drain(self) -> None:
+        q = self._queue
+        while q is not None and not q.empty():
+            q.get_nowait()
+
+    async def _wait_ready(self, ws) -> None:
+        async def wait() -> None:
+            async for raw in ws:
+                for event in self._parse(raw):
+                    if event[0] == "ready":
+                        return
+                    if event[0] == "error":
+                        message = protocol.explain_error(event[1], event[2])
+                        if "限流" in message:
+                            raise _ServerError(message)
+                        raise FatalError(message)
+
+        await asyncio.wait_for(wait(), timeout=15)
+
+    def _parse(self, raw) -> list[tuple]:
+        if isinstance(raw, bytes):
+            return []
+        try:
+            evt = json.loads(raw)
+        except ValueError:
+            return []
+        return protocol.parse_event(evt) if isinstance(evt, dict) else []
+
+    async def _pump(self, ws) -> None:
+        sender = asyncio.create_task(self._sender(ws))
+        receiver = asyncio.create_task(self._receiver(ws))
+        stopper = asyncio.create_task(self._stop.wait())
+        done, _ = await asyncio.wait({sender, receiver, stopper}, return_when=asyncio.FIRST_COMPLETED)
+
+        if stopper in done:
+            sender.cancel()
+            try:
+                await ws.send(protocol.session_finish())
+                await asyncio.wait_for(receiver, timeout=3)
+            except Exception:
+                pass
+            receiver.cancel()
+            await asyncio.gather(sender, receiver, return_exceptions=True)
+            return
+
+        for task in (sender, receiver, stopper):
+            if not task.done():
+                task.cancel()
+        results = await asyncio.gather(sender, receiver, stopper, return_exceptions=True)
+        for result in results:
+            if isinstance(result, Exception) and not isinstance(result, asyncio.CancelledError):
+                raise result
+        raise _ServerError("连接结束")
+
+    async def _sender(self, ws) -> None:
+        assert self._queue is not None
+        pending = bytearray()
+        while True:
+            pending += await self._queue.get()
+            while len(pending) >= protocol.CHUNK_BYTES:
+                chunk = bytes(pending[: protocol.CHUNK_BYTES])
+                del pending[: protocol.CHUNK_BYTES]
+                await ws.send(protocol.audio_append(chunk))
+
+    async def _receiver(self, ws) -> None:
+        async for raw in ws:
+            for event in self._parse(raw):
+                kind = event[0]
+                if kind == "error":
+                    message = protocol.explain_error(event[1], event[2])
+                    self.on_event("error", message)
+                    raise _ServerError(message)
+                if kind == "finished":
+                    return
+                if kind != "ready":
+                    self.on_event(*event)
+
+
+class _ServerError(Exception):
+    """服务器主动报错或断开，重连即可。"""
