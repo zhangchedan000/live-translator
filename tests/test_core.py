@@ -326,10 +326,40 @@ def test_client_retries_when_server_unreachable_then_stops():
         cfg = base_cfg(endpoint_override="ws://127.0.0.1:9/x")  # 没有服务在听
         client = TranslatorClient(cfg, lambda *e: events.append(e), lambda s, m: statuses.append((s, m)))
         task = asyncio.create_task(client.run())
-        await asyncio.sleep(1.5)
+        for _ in range(200):  # Windows 上"连接被拒绝"要等两秒左右才返回
+            await asyncio.sleep(0.05)
+            if any(s == "reconnecting" for s, _ in statuses):
+                break
         client.stop()
         await asyncio.wait_for(task, timeout=5)
 
     asyncio.run(scenario())
     states = [s for s, _ in statuses]
     assert "reconnecting" in states and states[-1] == "stopped"
+
+
+def test_client_stop_while_still_connecting_returns_quickly():
+    """服务器接了连接却一直不回应时，点停止也要马上退出，不能卡十几秒。"""
+    events, statuses = [], []
+
+    async def scenario():
+        release = asyncio.Event()
+
+        async def silent(ws):
+            await release.wait()
+
+        async with serve(silent, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            cfg = base_cfg(endpoint_override=f"ws://127.0.0.1:{port}/x")
+            client = TranslatorClient(cfg, lambda *e: events.append(e), lambda s, m: statuses.append((s, m)))
+            task = asyncio.create_task(client.run())
+            await asyncio.sleep(0.5)
+            started = time.time()
+            client.stop()
+            await asyncio.wait_for(task, timeout=5)
+            release.set()
+            return time.time() - started
+
+    elapsed = asyncio.run(scenario())
+    assert elapsed < 2.0
+    assert [s for s, _ in statuses] == ["connecting", "stopped"]

@@ -35,6 +35,7 @@ class TranslatorClient:
         self._queue: asyncio.Queue[bytes] | None = None
         self._stop: asyncio.Event | None = None
         self._live = False
+        self._backoff = 1.0
 
     # ---- 供其他线程调用 ----
     def feed(self, pcm16: bytes) -> None:
@@ -69,7 +70,7 @@ class TranslatorClient:
         self._loop = asyncio.get_running_loop()
         self._queue = asyncio.Queue()
         self._stop = asyncio.Event()
-        backoff = 1.0
+        self._backoff = 1.0
         try:
             url = protocol.build_url(self.cfg)
             headers = protocol.build_headers(self.cfg)
@@ -84,21 +85,7 @@ class TranslatorClient:
             first = False
             reason = ""
             try:
-                async with connect(
-                    url,
-                    additional_headers=headers,
-                    open_timeout=15,
-                    ping_interval=20,
-                    ping_timeout=20,
-                    max_size=None,
-                ) as ws:
-                    await ws.send(setup)
-                    await self._wait_ready(ws)
-                    self._drain()
-                    self._live = True
-                    backoff = 1.0
-                    self.on_status("live", "翻译中")
-                    await self._pump(ws)
+                await self._session(url, headers, setup)
             except FatalError as exc:
                 self._live = False
                 self.on_status("fatal", str(exc))
@@ -129,14 +116,53 @@ class TranslatorClient:
 
             if self._stop.is_set():
                 break
-            self.on_status("reconnecting", f"{reason}，{backoff:.0f} 秒后自动重连…")
+            delay = self._backoff
+            self._backoff = min(delay * 2, 15.0)
+            self.on_status("reconnecting", f"{reason}，{delay:.0f} 秒后自动重连…")
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=backoff)
+                await asyncio.wait_for(self._stop.wait(), timeout=delay)
             except asyncio.TimeoutError:
                 pass
-            backoff = min(backoff * 2, 15.0)
 
         self.on_status("stopped", "已停止")
+
+    async def _session(self, url: str, headers: dict, setup: str) -> None:
+        """连接一次并一直翻译到断开。点「停止」时，即使还卡在连接阶段也能马上退出。"""
+        assert self._stop is not None
+        work = asyncio.create_task(self._connect_and_pump(url, headers, setup))
+        stop = asyncio.create_task(self._stop.wait())
+        try:
+            await asyncio.wait({work, stop}, return_when=asyncio.FIRST_COMPLETED)
+            if not work.done():
+                # 已经在翻译：给它几秒钟正常结束会话；还在连接：直接取消
+                if self._live:
+                    await asyncio.wait({work}, timeout=5)
+                if not work.done():
+                    work.cancel()
+            try:
+                await work
+            except asyncio.CancelledError:
+                if not self._stop.is_set():
+                    raise
+        finally:
+            stop.cancel()
+
+    async def _connect_and_pump(self, url: str, headers: dict, setup: str) -> None:
+        async with connect(
+            url,
+            additional_headers=headers,
+            open_timeout=15,
+            ping_interval=20,
+            ping_timeout=20,
+            max_size=None,
+        ) as ws:
+            await ws.send(setup)
+            await self._wait_ready(ws)
+            self._drain()
+            self._live = True
+            self._backoff = 1.0  # 连上了，下次断线从 1 秒开始重试
+            self.on_status("live", "翻译中")
+            await self._pump(ws)
 
     def _drain(self) -> None:
         q = self._queue
