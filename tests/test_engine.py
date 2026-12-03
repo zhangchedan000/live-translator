@@ -5,7 +5,7 @@ import threading
 import time
 
 import numpy as np
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtWidgets import QApplication
 from websockets.asyncio.server import serve
 
 from live_translator import audio, config, protocol
@@ -83,7 +83,7 @@ def test_engine_end_to_end(monkeypatch, tmp_path):
     thread.start()
     assert ready.wait(5)
 
-    app = QCoreApplication.instance() or QCoreApplication([])
+    app = QApplication.instance() or QApplication([])
     engine = Engine()
     statuses, texts, levels = [], [], []
     engine.status.connect(lambda s, m: statuses.append((s, m)))
@@ -150,7 +150,7 @@ def test_engine_end_to_end(monkeypatch, tmp_path):
 def test_engine_reports_missing_microphone(monkeypatch, tmp_path):
     monkeypatch.setattr(audio, "list_devices", lambda rescan=False: ([], []))
     monkeypatch.setattr(config, "log_dir", lambda: tmp_path)
-    app = QCoreApplication.instance() or QCoreApplication([])
+    app = QApplication.instance() or QApplication([])
     engine = Engine()
     statuses = []
     engine.status.connect(lambda s, m: statuses.append((s, m)))

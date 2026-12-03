@@ -29,6 +29,14 @@ def selftest(report_path: str) -> int:
         lines.append(f"inputs={len(inputs)} outputs={len(outputs)}")
         lines.append(f"tabs={window.tabs.count()}")
         lines.append("url=" + protocol.build_url({"workspace_id": "ws", "region": "singapore", "model": "m"}))
+        # 弹幕组件：确认打包后也能加载
+        import httpx
+        from TikTokLive import TikTokLiveClient
+        from TikTokLive.client import errors as tiktok_errors
+        from TikTokLive.events import CommentEvent, FollowEvent, GiftEvent
+
+        TikTokLiveClient(unique_id="selftest")
+        lines.append(f"tiktoklive_loaded=True httpx={httpx.__version__}")
         if audio.sd is None:
             code = 2
         window.close()

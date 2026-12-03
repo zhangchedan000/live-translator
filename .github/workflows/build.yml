@@ -29,12 +29,13 @@ jobs:
 
       - name: 写入版本号
         shell: bash
-        run: echo "VERSION = \"v0.1.${{ github.run_number }}\"" > live_translator/_build.py
+        run: echo "VERSION = \"v0.2.${{ github.run_number }}\"" > live_translator/_build.py
 
       - name: 打包
         run: >
           pyinstaller --noconfirm --clean --windowed --name LiveTranslator
           --collect-binaries _sounddevice_data --collect-data _sounddevice_data
+          --collect-all TikTokLive --collect-all TikTokLiveProto
           main.py
 
       - name: 自检（确认打包后的程序能启动、声卡组件能加载）
@@ -60,7 +61,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.1.${{ github.run_number }}" LiveTranslator-win64.zip \
+          gh release create "v0.2.${{ github.run_number }}" LiveTranslator-win64.zip \
             --target "${{ github.sha }}" \
-            --title "直播同传 v0.1.${{ github.run_number }}" \
+            --title "直播同传 v0.2.${{ github.run_number }}" \
             --notes "下载 LiveTranslator-win64.zip，解压后双击 LiveTranslator.exe 运行。使用方法见仓库首页的说明。"

@@ -9,7 +9,7 @@ import threading
 import numpy as np
 from PySide6.QtCore import QObject, Signal
 
-from . import audio, config, protocol
+from . import audio, comments, config, protocol
 from .client import TranslatorClient
 
 
@@ -186,3 +186,43 @@ class Engine(QObject):
                 log.close()
             except Exception:
                 pass
+
+
+class CommentEngine(QObject):
+    """弹幕翻译的后台线程。和语音翻译互相独立，一个出问题不影响另一个。"""
+
+    # 状态：connecting / live / reconnecting / warning / stopped / fatal
+    status = Signal(str, str)
+    item = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._thread: threading.Thread | None = None
+        self._pipeline: comments.CommentPipeline | None = None
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self, cfg: dict, source=None) -> None:
+        if self.is_running():
+            return
+        cfg = dict(cfg)
+        source = source or comments.TikTokSource(cfg.get("tiktok_username", ""), cfg.get("euler_api_key", ""))
+        self._pipeline = comments.CommentPipeline(cfg, source, self.item.emit, self.status.emit)
+        self._thread = threading.Thread(target=self._run, args=(self._pipeline,), daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        pipeline = self._pipeline
+        if pipeline is not None:
+            pipeline.stop()
+
+    def wait(self, timeout: float = 5.0) -> None:
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def _run(self, pipeline: comments.CommentPipeline) -> None:
+        try:
+            asyncio.run(pipeline.run())
+        except Exception as exc:
+            self.status.emit("fatal", f"弹幕功能出现意外错误：{type(exc).__name__}: {exc}")

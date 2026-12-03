@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import collections
+import html
 import os
 import time
 
@@ -10,6 +12,7 @@ from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut, QTex
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFormLayout,
     QGridLayout,
@@ -28,13 +31,14 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QTextBrowser,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from . import APP_TITLE, VERSION, audio, config
-from .engine import Engine
+from .engine import CommentEngine, Engine
 
 MODELS = [
     "qwen3.8-livetranslate-flash-realtime",
@@ -57,13 +61,17 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{APP_TITLE}  {VERSION}")
-        self.resize(980, 680)
+        self.resize(1180, 720)
         self.cfg = config.load()
         self.engine = Engine(self)
         self.engine.status.connect(self._on_status)
         self.engine.text.connect(self._on_text)
         self.engine.level.connect(self._on_level)
         self.engine.notice.connect(self._on_notice)
+        self.comment_engine = CommentEngine(self)
+        self.comment_engine.status.connect(self._on_comment_status)
+        self.comment_engine.item.connect(self._on_comment_item)
+        self._comments: collections.deque[dict] = collections.deque(maxlen=400)
         self._started_at = 0.0
         self._state = "idle"
 
@@ -146,11 +154,16 @@ class MainWindow(QMainWindow):
         status.addWidget(self.level_bar)
         root.addLayout(status)
 
+        subtitles = QSplitter(Qt.Vertical)
+        self.src_view, self.src_partial, top = self._subtitle_pane("你说的中文")
+        self.tgt_view, self.tgt_partial, below = self._subtitle_pane("观众听到的英文")
+        subtitles.addWidget(top)
+        subtitles.addWidget(below)
         splitter = QSplitter(Qt.Horizontal)
-        self.src_view, self.src_partial, left = self._subtitle_pane("你说的中文")
-        self.tgt_view, self.tgt_partial, right = self._subtitle_pane("观众听到的英文")
-        splitter.addWidget(left)
-        splitter.addWidget(right)
+        splitter.addWidget(subtitles)
+        splitter.addWidget(self._build_comment_pane())
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
         root.addWidget(splitter, 1)
 
         bottom = QHBoxLayout()
@@ -163,6 +176,43 @@ class MainWindow(QMainWindow):
         bottom.addWidget(log_btn)
         root.addLayout(bottom)
         return page
+
+    def _build_comment_pane(self) -> QWidget:
+        box = QGroupBox("直播间弹幕（自动翻成中文）")
+        layout = QVBoxLayout(box)
+
+        row = QHBoxLayout()
+        self.username_edit = QLineEdit(self.cfg["tiktok_username"])
+        self.username_edit.setPlaceholderText("TikTok 用户名，不带 @")
+        self.comment_btn = QPushButton("连接弹幕")
+        self.comment_btn.clicked.connect(self._toggle_comments)
+        row.addWidget(QLabel("直播间"))
+        row.addWidget(self.username_edit, 1)
+        row.addWidget(self.comment_btn)
+        layout.addLayout(row)
+
+        self.comment_status = QLabel("未连接。可以在开播前先点连接，开播后会自动连上。")
+        self.comment_status.setWordWrap(True)
+        self.comment_status.setStyleSheet("color:#666666;")
+        layout.addWidget(self.comment_status)
+
+        self.comment_view = QTextBrowser()
+        self.comment_view.setOpenLinks(False)
+        font = QFont()
+        font.setPointSize(12)
+        self.comment_view.setFont(font)
+        layout.addWidget(self.comment_view, 1)
+
+        options = QHBoxLayout()
+        self.only_questions = QCheckBox("只看提问")
+        self.only_questions.toggled.connect(self._render_comments)
+        clear_btn = QPushButton("清空弹幕")
+        clear_btn.clicked.connect(self._clear_comments)
+        options.addWidget(self.only_questions)
+        options.addStretch(1)
+        options.addWidget(clear_btn)
+        layout.addLayout(options)
+        return box
 
     def _subtitle_pane(self, title: str):
         box = QGroupBox(title)
@@ -351,10 +401,21 @@ class MainWindow(QMainWindow):
         self.endpoint_edit = QLineEdit(self.cfg["endpoint_override"])
         self.endpoint_edit.setPlaceholderText("一般留空")
         form.addRow("自定义服务地址", self.endpoint_edit)
+
+        self.text_model_edit = QLineEdit(self.cfg["text_model"])
+        self.text_model_edit.setPlaceholderText("qwen3.5-flash")
+        form.addRow("弹幕翻译模型", self.text_model_edit)
+
+        self.euler_edit = QLineEdit(self.cfg["euler_api_key"])
+        self.euler_edit.setEchoMode(QLineEdit.Password)
+        self.euler_edit.setPlaceholderText("可选，一般留空")
+        form.addRow("弹幕连接 Key", self.euler_edit)
         root.addLayout(form)
 
         tip = QLabel(
-            "API Key 和 Workspace ID 在阿里云百炼控制台获取，两者必须属于上面选择的同一个地域。\n"
+            "API Key 和 Workspace ID 在阿里云百炼控制台获取，两者必须属于上面选择的同一个地域。"
+            "语音翻译和弹幕翻译共用这一个 Key。\n"
+            "「弹幕连接 Key」是 EulerStream 的 Key，只有弹幕经常提示限流时才需要申请填写。\n"
             "这些信息只保存在这台电脑上，不会上传到别处。"
         )
         tip.setWordWrap(True)
@@ -425,6 +486,9 @@ class MainWindow(QMainWindow):
         else:
             cfg["voice_mode"] = "clone_once"
         cfg["output_gain"] = self.gain_slider.value() / 100.0
+        cfg["tiktok_username"] = self.username_edit.text().strip().lstrip("@")
+        cfg["text_model"] = self.text_model_edit.text().strip() or "qwen3.5-flash"
+        cfg["euler_api_key"] = self.euler_edit.text().strip()
         return cfg
 
     def _save(self) -> None:
@@ -519,10 +583,86 @@ class MainWindow(QMainWindow):
         os.makedirs(folder, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
+    # ------------------------------------------------------------------ 弹幕
+    def _toggle_comments(self) -> None:
+        if self.comment_engine.is_running():
+            self.comment_btn.setEnabled(False)
+            self.comment_btn.setText("正在断开…")
+            self.comment_engine.stop()
+            return
+        cfg = self._collect()
+        self._save()
+        if not cfg["tiktok_username"]:
+            QMessageBox.information(self, APP_TITLE, "请先填写你的 TikTok 用户名（不带 @）。")
+            return
+        self.comment_engine.start(cfg)
+        self.comment_btn.setText("断开弹幕")
+        self.username_edit.setEnabled(False)
+
+    def _on_comment_status(self, state: str, message: str) -> None:
+        color = {"live": "#1a7f37", "fatal": "#cf222e", "warning": "#d48806", "reconnecting": "#d48806"}.get(state, "#666666")
+        self.comment_status.setStyleSheet(f"color:{color};")
+        self.comment_status.setText(message)
+        if state in ("stopped", "fatal"):
+            self.comment_btn.setEnabled(True)
+            self.comment_btn.setText("连接弹幕")
+            self.username_edit.setEnabled(True)
+
+    def _on_comment_item(self, item: dict) -> None:
+        self._comments.append(item)
+        if self.only_questions.isChecked() and not (item["kind"] == "comment" and item["question"]):
+            return
+        bar = self.comment_view.verticalScrollBar()
+        at_bottom = bar.value() >= bar.maximum() - 4
+        self.comment_view.append(self._comment_html(item))
+        if self.comment_view.document().blockCount() > 1200:
+            self._render_comments()
+        elif at_bottom:
+            bar.setValue(bar.maximum())
+
+    def _comment_html(self, item: dict) -> str:
+        """评论内容来自陌生观众，全部转义后再显示。"""
+        name = html.escape(item["name"] or "观众")
+        name_zh = html.escape(item["name_zh"])
+        who = f"<b>{name_zh}</b> <span style='color:#888888;'>({name})</span>" if name_zh else f"<b>{name}</b>"
+        if item["kind"] == "gift":
+            return f"<div style='color:#8250df;'>🎁 {who} 送了 {html.escape(item['text'])}</div>"
+        if item["kind"] == "follow":
+            return f"<div style='color:#8250df;'>➕ {who} 关注了你</div>"
+        original = html.escape(item["text"])
+        if item["translated"] and item["text_zh"] != item["text"]:
+            body = f"{html.escape(item['text_zh'])}<br><span style='color:#888888; font-size:10pt;'>{original}</span>"
+        else:
+            body = original
+        if item["question"]:
+            return (
+                "<table width='100%' cellpadding='4' cellspacing='0' bgcolor='#fff3bf'><tr>"
+                f"<td style='color:#000000;'>❓ {who}：<b>{body}</b></td></tr></table>"
+            )
+        return f"<div>{who}：{body}</div>"
+
+    def _render_comments(self) -> None:
+        only = self.only_questions.isChecked()
+        rows = [
+            self._comment_html(item)
+            for item in self._comments
+            if not only or (item["kind"] == "comment" and item["question"])
+        ]
+        self.comment_view.setHtml("".join(rows))
+        bar = self.comment_view.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def _clear_comments(self) -> None:
+        self._comments.clear()
+        self.comment_view.clear()
+
     def closeEvent(self, event) -> None:
         self._collect()
         self._save()
         if self.engine.is_running():
             self.engine.stop()
-            self.engine.wait(4.0)
+        if self.comment_engine.is_running():
+            self.comment_engine.stop()
+        self.engine.wait(4.0)
+        self.comment_engine.wait(4.0)
         event.accept()

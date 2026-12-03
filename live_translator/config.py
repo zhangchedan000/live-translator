@@ -28,6 +28,11 @@ DEFAULTS: dict = {
     "output_device": "",
     "monitor_device": "",
     "output_gain": 1.0,
+    # 弹幕翻译
+    "tiktok_username": "",
+    "text_model": "qwen3.5-flash",
+    "euler_api_key": "",  # 可选：EulerStream 的 Key，用来提高弹幕连接的额度
+    "text_endpoint_override": "",  # 一般留空
 }
 
 
