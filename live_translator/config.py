@@ -36,6 +36,7 @@ DEFAULTS: dict = {
     # 弹幕翻译用哪家服务：aliyun / custom / tencent / baidu / google_free
     "comment_provider": "aliyun",
     "comment_fallback": "",  # 备用服务，空 = 不用
+    "name_mode": "smart",  # 名字怎么处理：smart 像真人名的才翻 / all 都尝试翻 / off 不翻，保留原名
     "llm_preset": "siliconflow",
     "llm_base_url": "https://api.siliconflow.cn/v1",
     "llm_api_key": "",

@@ -102,16 +102,16 @@ def test_tencent_translates_text_and_names():
         # 服务器端验签：用收到的原始内容重新算，必须和请求头里的一致
         signature, _ = expected_tencent_signature("secretexample", request.content.decode(), int(request.headers["X-TC-Timestamp"]))
         assert f"Signature={signature}" in request.headers["Authorization"]
-        table = {"Do you have it in blue?": "你有蓝色的吗？", "Mike": "迈克", "love it": "喜欢", "CoffeeLover": "Coffee爱好者"}
+        table = {"Do you have it in blue?": "你有蓝色的吗？", "Mike": "迈克", "love it": "喜欢", "Coffee Lover": "Coffee爱好者"}
         return httpx.Response(200, json={"Response": {"TargetTextList": [table[t] for t in body["SourceTextList"]], "RequestId": "r"}})
 
     translator = comments.TencentTranslator(tencent_cfg(), http=client(handler))
-    batch = [item(1, "Mike_92", "Do you have it in blue?"), item(2, "CoffeeLover", "love it"), item(3, "12345", "😂😂")]
+    batch = [item(1, "Mike_92", "Do you have it in blue?"), item(2, "Coffee Lover", "love it"), item(3, "12345", "😂😂")]
     run(translator.translate(batch))
     assert seen["url"] == "https://tmt.tencentcloudapi.com/"
     assert seen["body"]["Source"] == "auto" and seen["body"]["Target"] == "zh"
     # 名字去掉数字下划线后再翻；纯表情不送；重复的不重复送
-    assert seen["body"]["SourceTextList"] == ["Do you have it in blue?", "Mike", "love it", "CoffeeLover"]
+    assert seen["body"]["SourceTextList"] == ["Do you have it in blue?", "Mike", "love it", "Coffee Lover"]
     assert batch[0]["text_zh"] == "你有蓝色的吗？" and batch[0]["name_zh"] == "迈克" and batch[0]["question"] is True
     assert batch[1]["text_zh"] == "喜欢" and batch[1]["question"] is False
     assert batch[1]["name_zh"] == ""  # 翻出来还夹着英文的名字不采用，保留原名
@@ -507,3 +507,86 @@ def test_service_change_reaches_running_comments_without_banner(window):  # noqa
     w._autosave()
     assert w.comment_engine.updated_with["comment_provider"] == "google_free"
     assert not w.banner.isVisible()
+
+
+# ---------------------------------------------------------------- 名字的处理方式
+def test_real_name_detection():
+    yes = ["Mike", "Brendan Jensen", "Harshe Potula", "Manny", "Banuelos Music", "Mary Ann Lee", "José"]
+    no = ["djob", "athletictapes", "doudou", "FunWithMusic", "Double A", "Cwoody extra words here now", "MIKE", "Al", "mike jones", ""]
+    for name in yes:
+        assert comments.looks_like_real_name(name), name
+    for name in no:
+        assert not comments.looks_like_real_name(name), name
+
+
+def names_sent(mode, names):
+    """用机器翻译时，哪些名字会被送去翻译。"""
+    sent = []
+
+    def handler(request):
+        texts = json.loads(request.content)["SourceTextList"]
+        sent.extend(texts)
+        return httpx.Response(200, json={"Response": {"TargetTextList": ["工作" if t == "djob" else "迈克" if t == "Mike" else "译文" for t in texts]}})
+
+    translator = comments.TencentTranslator(tencent_cfg(name_mode=mode), http=client(handler))
+    batch = [item(i, name, "hello there") for i, name in enumerate(names)]
+    run(translator.translate(batch))
+    return [t for t in sent if t != "hello there"], {b["name"]: b["name_zh"] for b in batch}
+
+
+def test_name_modes_with_machine_translation():
+    names = ["djob007", "Mike_92", "athletictapes", "Brendan Jensen"]
+    sent, shown = names_sent("smart", names)
+    assert sent == ["Mike", "Brendan Jensen"]  # 网名不送去翻，也省了字符额度
+    assert shown["djob007"] == "" and shown["athletictapes"] == "" and shown["Mike_92"] == "迈克"
+
+    sent, shown = names_sent("all", names)
+    assert sent == ["djob", "Mike", "athletictapes", "Brendan Jensen"] and shown["djob007"] == "工作"  # 之前的行为，想要可以选回来
+
+    sent, shown = names_sent("off", names)
+    assert sent == [] and set(shown.values()) == {""}
+
+
+def test_name_mode_off_with_llm_and_cache_reset_on_change():
+    llm = FakeLLM()
+    settings = cfg(api_key="k", workspace_id="w", name_mode="off")
+    translator = comments.CommentTranslator(settings, http=client(llm.handler))
+    batch = [item(1, "Mike", "hello there")]
+    run(translator.translate(batch))
+    assert "name" not in json.loads(llm.requests[0][1]["messages"][1]["content"])["comments"][0]
+    assert batch[0]["name_zh"] == ""
+
+    chain = comments.ChainTranslator(cfg(comment_provider="google_free"))
+    chain.cache.put_name("djob007", "工作")
+    chain.cfg = dict(chain.cfg, llm_model="x")  # 改别的设置：名字缓存保留
+    assert chain.cached_name("djob007") == "工作"
+    chain.cfg = dict(chain.cfg, name_mode="off")  # 改名字的处理方式：之前翻错的名字不再沿用
+    assert chain.cached_name("djob007") is None
+
+
+def test_name_mode_setting_is_saved_and_reaches_running_comments(window, tmp_path):  # noqa: F811
+    w = window
+    assert w.name_mode_box.currentData() == "smart"
+    w.username_edit.setText("myshop")
+    w._toggle_comments()
+    w.name_mode_box.setCurrentIndex(w.name_mode_box.findData("off"))
+    w._autosave()
+    assert saved(tmp_path)["name_mode"] == "off"
+    assert w.comment_engine.updated_with["name_mode"] == "off"
+
+
+def test_machine_translation_uses_the_glossary_for_brand_names():
+    """截图里 Tudor 被翻成"都铎"。术语表里写了 帝舵/Tudor 之后，送去翻译的原文里已经换成了帝舵。"""
+    sent = []
+
+    def handler(request):
+        texts = json.loads(request.content)["SourceTextList"]
+        sent.extend(texts)
+        return httpx.Response(200, json={"Response": {"TargetTextList": [t.replace("What happened to ", "怎么了：") for t in texts]}})
+
+    translator = comments.TencentTranslator(tencent_cfg(glossary=[["帝舵", "Tudor"]]), http=client(handler))
+    batch = [item(1, "11", "What happened to Tudor"), item(2, "22", "What happened to Tudor")]
+    run(translator.translate(batch))
+    assert sent == ["What happened to 帝舵"]  # 两条相同的评论只送一次
+    assert batch[0]["text_zh"] == "怎么了：帝舵" and batch[1]["text_zh"] == "怎么了：帝舵"
+    assert translator.cached_text("what happened to tudor") == ("怎么了：帝舵", True)

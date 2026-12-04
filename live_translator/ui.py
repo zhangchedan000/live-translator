@@ -852,6 +852,18 @@ class MainWindow(QMainWindow):
         layout.addLayout(choose)
         self.test_status = muted("填好后点「测试翻译」，会用上面选的翻译服务翻一条示例评论，马上知道通不通。")
         layout.addWidget(self.test_status)
+        self.name_mode_box = QComboBox()
+        for key, label in comments.NAME_MODES:
+            self.name_mode_box.addItem(label, key)
+        self.name_mode_box.setCurrentIndex(max(0, self.name_mode_box.findData(self.cfg["name_mode"])))
+        self.name_mode_box.currentIndexChanged.connect(self._changed)
+        name_row = QHBoxLayout()
+        name_row.addLayout(field("观众的名字", self.name_mode_box))
+        name_row.addWidget(
+            muted("机器翻译会把网名当成普通单词硬翻（比如 djob007 变成“工作”）。“智能”只翻 Mike、Brendan Jensen 这种像真人名的，其余保留原名。改完对之后新出现的名字生效。"),
+            1, Qt.AlignBottom,
+        )
+        layout.addLayout(name_row)
 
         # 各家服务各自要填的内容：只显示当前选中的（主服务或备用）那几组
         self.provider_groups: dict[str, QWidget] = {}
@@ -1125,6 +1137,7 @@ class MainWindow(QMainWindow):
         cfg["euler_api_key"] = self.euler_edit.text().strip()
         cfg["comment_provider"] = self.provider_box.currentData()
         cfg["comment_fallback"] = self.fallback_box.currentData()
+        cfg["name_mode"] = self.name_mode_box.currentData()
         cfg["llm_preset"] = self.preset_box.currentData()
         cfg["llm_base_url"] = self.llm_url_edit.text().strip()
         cfg["llm_api_key"] = self.llm_key_edit.text().strip()

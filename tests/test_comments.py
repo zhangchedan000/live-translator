@@ -25,6 +25,25 @@ def test_helpers():
     assert comments.looks_like_question("price")
     assert comments.looks_like_question("Shipping to Canada")
     assert not comments.looks_like_question("love this")
+    # 用户真实截图里的句子
+    for text in ["What happened to Tudor", "are those marks from wrap?", "Year?", "Card or box?", "Full link ?",
+                 "If I got watch from you do you know place to get more links?", "@Brendan Jensen is it real",
+                 "can you show the back", "Could you ship to Canada", "does it come with box", "anyone know the size"]:
+        assert comments.looks_like_question(text), text
+    for text in ["Let's hope this one doesn't sell for above resale price🤦", "Could be wrong tho! I'm newer to this world",
+                 "Cheapest I see is $3908", "@Brendan Jensen not worth that on secondary market", "It's gold capped",
+                 "Gold capped!", "good deal!", "custom bidding looks like jumps.", "what a deal!", "Tf how",
+                 "they seem to run away pretty quick", "could be", "I like the color of this one a lot"]:
+        assert not comments.looks_like_question(text), text
+
+
+def test_apply_glossary_before_machine_translation():
+    glossary = [["帝舵", "Tudor"], ["冰丝", "ice silk"], ["冰", "ice"], ["", "x"]]
+    assert comments.apply_glossary("What happened to Tudor", glossary) == "What happened to 帝舵"
+    assert comments.apply_glossary("TUDOR or tudor?", glossary) == "帝舵 or 帝舵?"
+    assert comments.apply_glossary("is it ice silk or just ice", glossary) == "is it 冰丝 or just 冰"  # 长的词优先
+    assert comments.apply_glossary("Tudors and nice price", glossary) == "Tudors and nice price"  # 只换完整的词
+    assert comments.apply_glossary("hello", []) == "hello"
     assert comments.chat_url(cfg()) == "https://ws1.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions"
     with pytest.raises(protocol.ConfigError):
         comments.chat_url(cfg(workspace_id=""))
