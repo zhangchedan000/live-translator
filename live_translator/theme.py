@@ -94,6 +94,8 @@ QFrame#card {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius:
 QFrame#subcard {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 8px; }}
 QFrame#banner {{ background: #3a2f12; border: 1px solid #6b5416; border-radius: 8px; }}
 QFrame#banner QLabel {{ color: #ffd98a; }}
+QFrame#alarm {{ background: #4a1820; border: 1px solid #b3394a; border-radius: 8px; }}
+QFrame#alarm QLabel {{ color: #ffc2c9; font-weight: 700; }}
 
 QTabWidget::pane {{ border: none; top: 6px; }}
 QTabBar {{ background: transparent; qproperty-drawBase: 0; }}
@@ -186,6 +188,7 @@ QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; im
 
 QScrollArea {{ background: transparent; border: none; }}
 QWidget#scrollPage {{ background: {BG}; }}
+QScrollArea#phraseStrip, QScrollArea#phraseStrip > QWidget, QWidget#phraseHolder {{ background: transparent; border: none; }}
 QSplitter::handle {{ background: transparent; }}
 QSplitter::handle:horizontal {{ width: 10px; }}
 QSplitter::handle:vertical {{ height: 10px; }}

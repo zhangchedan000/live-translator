@@ -124,6 +124,17 @@ class Engine(QObject):
         client.reconfigure(cfg)
         return True
 
+    def play_clip(self, mono: np.ndarray, rate: int) -> bool:
+        """把一段现成的声音（快捷话）送到直播输出和监听耳机。没在翻译时返回 False。"""
+        players = list(self._players)
+        if not self.is_running() or not players or mono.size == 0:
+            return False
+        gain = self._gain
+        clip = np.clip(mono * gain, -1.0, 1.0) if gain != 1.0 else mono
+        for player, _, _ in players:
+            player.push(audio.Resampler(rate, player.rate).process(clip.astype(np.float32)))
+        return True
+
     def set_passthrough(self, on: bool) -> None:
         """原声直通：暂停翻译，把麦克风原声直接送到输出。"""
         self._passthrough = bool(on)
@@ -289,6 +300,147 @@ class Engine(QObject):
                 log.close()
             except Exception:
                 pass
+
+
+def trim_silence(mono: np.ndarray, rate: int, floor: float = 0.01, pad: float = 0.06) -> np.ndarray:
+    """去掉开头和结尾的空白，这样点一下就立刻出声。"""
+    loud = np.flatnonzero(np.abs(mono) > floor)
+    if loud.size == 0:
+        return mono[:0]
+    extra = int(rate * pad)
+    return mono[max(0, int(loud[0]) - extra): min(mono.size, int(loud[-1]) + extra + 1)]
+
+
+class PhraseMaker(QObject):
+    """做一句快捷话：你用中文说一遍，把翻译服务用你的音色说出的英文录下来存好。
+
+    走的就是直播时的同一条翻译通道，所以音色、术语表都和直播一致。
+    """
+
+    QUIET_AFTER = 2.5  # 英文说完、你也不说了，安静这么久就自动收尾
+    MAX_SECONDS = 45.0
+    LOUD = 0.012
+
+    status = Signal(str, str)  # connecting / listening / idle
+    text = Signal(str, str)  # (目前听到的中文, 目前翻出的英文)
+    level = Signal(float)
+    finished = Signal(object, str, str)  # (单声道 float32 24kHz, 中文, 英文)
+    failed = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._thread: threading.Thread | None = None
+        self._client: TranslatorClient | None = None
+        self._cancelled = False
+        self._finish_at: float | None = None
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self, cfg: dict) -> None:
+        if self.is_running():
+            return
+        self._cancelled, self._finish_at = False, None
+        self._thread = threading.Thread(target=self._run, args=(dict(cfg),), daemon=True)
+        self._thread.start()
+
+    def finish(self) -> None:
+        """用户点了"说完了"：不再收新的话，等英文出完就收尾。"""
+        if self._finish_at is None:
+            self._finish_at = time.monotonic()
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        client = self._client
+        if client is not None:
+            client.stop()
+
+    def wait(self, timeout: float = 5.0) -> None:
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def _run(self, cfg: dict) -> None:
+        capture = None
+        chunks: list[np.ndarray] = []
+        zh: list[str] = []
+        en: list[str] = []
+        state = {"ready": None, "last_audio": 0.0, "last_loud": 0.0, "problem": "", "n": 0}
+        try:
+            inputs, _ = audio.list_devices()
+            mic = audio.find_device(inputs, cfg.get("input_device", ""))
+            if mic is None:
+                raise audio.AudioError("找不到麦克风。请到「直播」页点「刷新设备」重新选择。")
+            to_model = audio.Resampler(mic["rate"], protocol.INPUT_RATE)
+            boost = min(8.0, max(0.1, float(cfg.get("mic_boost", 1.0) or 1.0)))
+
+            def on_event(kind: str, *args) -> None:
+                if kind == "audio":
+                    pcm = np.frombuffer(args[0][: len(args[0]) // 2 * 2], dtype="<i2").astype(np.float32) / 32768.0
+                    chunks.append(pcm)
+                    state["last_audio"] = time.monotonic()
+                elif kind in ("src_final", "tgt_final") and (args[1] or "").strip():
+                    (zh if kind == "src_final" else en).append(args[1].strip())
+                    self.text.emit("".join(zh), " ".join(en))
+                elif kind == "error":
+                    state["problem"] = args[0]
+
+            def on_status(status: str, message: str) -> None:
+                if status == "connecting":
+                    self.status.emit("connecting", "正在连接翻译服务…")
+                elif status == "live":
+                    state["ready"] = state["last_loud"] = time.monotonic()
+                    self.status.emit("listening", "已连上，现在用中文把这句话说一遍，说完点「说完了」。")
+                elif status in ("reconnecting", "fatal"):
+                    state["problem"] = message
+                    client.stop()
+
+            client = TranslatorClient(cfg, on_event, on_status)
+            self._client = client
+
+            def on_audio(mono: np.ndarray) -> None:
+                if boost != 1.0:
+                    mono = np.clip(mono * boost, -1.0, 1.0)
+                rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
+                state["n"] += 1
+                if state["n"] % 3 == 0:
+                    self.level.emit(rms)
+                now = time.monotonic()
+                pcm = np.clip(to_model.process(mono), -1.0, 1.0)
+                if self._finish_at is not None:
+                    pcm = np.zeros_like(pcm)  # 说完了：只送静音，让服务器把最后一句收尾
+                elif rms >= self.LOUD:
+                    state["last_loud"] = now
+                client.feed((pcm * 32767.0).astype("<i2").tobytes())
+                if state["ready"] is None:
+                    return
+                quiet = now - max(state["last_audio"], state["last_loud"], self._finish_at or 0.0)
+                if (
+                    (chunks and en and quiet > self.QUIET_AFTER)
+                    or (self._finish_at is not None and now - self._finish_at > 12.0)
+                    or now - state["ready"] > self.MAX_SECONDS
+                ):
+                    client.stop()
+
+            capture = audio.Capture(mic, on_audio)
+            asyncio.run(client.run())
+        except audio.AudioError as exc:
+            state["problem"] = str(exc)
+        except Exception as exc:
+            state["problem"] = f"出现意外错误：{type(exc).__name__}: {exc}"
+        finally:
+            if capture is not None:
+                capture.close()
+            self._client = None
+            self.level.emit(0.0)
+
+        self.status.emit("idle", "")
+        if self._cancelled:
+            return
+        mono = trim_silence(np.concatenate(chunks), protocol.OUTPUT_RATE) if chunks else np.zeros(0, dtype=np.float32)
+        if mono.size < protocol.OUTPUT_RATE // 10:
+            self.failed.emit(state["problem"] or "没有录到英文。请检查麦克风，离近一点、声音大一点再试一次。")
+            return
+        self.finished.emit(mono.astype(np.float32), "".join(zh), " ".join(en))
 
 
 class Recorder(QObject):

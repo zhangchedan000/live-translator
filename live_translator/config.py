@@ -28,6 +28,8 @@ DEFAULTS: dict = {
     "output_device": "",
     "monitor_device": "",
     "output_gain": 1.0,
+    "phrases": [],  # 快捷话：[{"id": 文件名, "zh": 中文, "en": 英文}]，声音存在数据文件夹的 phrases 里
+    "alert_sound": True,  # 直播中断线时响提示音
     "mic_boost": 1.0,  # 麦克风声音放大倍数（发给翻译前先放大）
     "mic_sensitivity": "standard",  # 服务器判断"有人在说话"的灵敏度：high / standard / low
     # 弹幕翻译
@@ -108,6 +110,24 @@ def voice_sample_path() -> Path:
     return config_dir() / "voice_sample.wav"
 
 
+def phrases_dir() -> Path:
+    """快捷话的声音文件。"""
+    return config_dir() / "phrases"
+
+
+def clean_phrases(items) -> list[dict]:
+    result, seen = [], set()
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id") or "").strip()
+        if not pid or pid in seen or not pid.replace("-", "").replace("_", "").isalnum():
+            continue
+        seen.add(pid)
+        result.append({"id": pid, "zh": str(item.get("zh") or "").strip(), "en": str(item.get("en") or "").strip()})
+    return result
+
+
 def cache_dir() -> Path:
     """下载的更新包、界面用的小图标等临时文件放这里。指定了数据文件夹就跟着走，不再占 C 盘。"""
     custom = custom_data_dir()
@@ -147,9 +167,15 @@ def move_data_dir(target: Path | None) -> None:
     import shutil
 
     old_sample, new_sample = old_config.parent / "voice_sample.wav", new_config.parent / "voice_sample.wav"
+    old_phrases, new_phrases = old_config.parent / "phrases", new_config.parent / "phrases"
     try:
         if old_sample.exists():
             shutil.copy2(old_sample, new_sample)
+        if old_phrases.is_dir():
+            new_phrases.mkdir(parents=True, exist_ok=True)
+            for item in old_phrases.iterdir():
+                if item.is_file():
+                    shutil.copy2(item, new_phrases / item.name)
         if old_config.exists():
             shutil.copy2(old_config, new_config)
         if old_logs.is_dir():
@@ -173,6 +199,8 @@ def move_data_dir(target: Path | None) -> None:
     try:
         old_config.unlink(missing_ok=True)
         old_sample.unlink(missing_ok=True)
+        if old_phrases.is_dir():
+            shutil.rmtree(old_phrases, ignore_errors=True)
         if old_logs.is_dir():
             for item in old_logs.iterdir():
                 if item.is_file() and (new_logs / item.name).exists():
@@ -203,6 +231,7 @@ def load(path: Path | None = None) -> dict:
         # 文件损坏时用默认设置，不让软件打不开
         pass
     cfg["glossary"] = clean_glossary(cfg["glossary"])
+    cfg["phrases"] = clean_phrases(cfg["phrases"])
     return cfg
 
 

@@ -52,7 +52,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import APP_TITLE, VERSION, audio, comments, config, hotkeys, protocol, theme, updater, voice_enroll
-from .engine import CommentEngine, Engine, MicTester, Preview, Recorder
+from .engine import CommentEngine, Engine, MicTester, PhraseMaker, Preview, Recorder
 
 MODELS = [
     "qwen3.8-livetranslate-flash-realtime",
@@ -173,6 +173,16 @@ class MainWindow(QMainWindow):
         self.recorder.finished.connect(self._on_record_finished)
         self.recorder.failed.connect(self._on_record_failed)
         self.preview = Preview()
+        self.phrase_maker = PhraseMaker(self)
+        self.phrase_maker.status.connect(self._on_phrase_status)
+        self.phrase_maker.text.connect(self._on_phrase_text)
+        self.phrase_maker.level.connect(lambda rms: self.phrase_level.setValue(level_percent(rms)))
+        self.phrase_maker.finished.connect(self._on_phrase_finished)
+        self.phrase_maker.failed.connect(lambda message: self._set_phrase_status(message, "fatal"))
+        self._phrase_audio: dict[str, tuple] = {}
+        self._alarms: dict[str, str] = {}
+        self._alarm_count = 0
+        self._comment_state = "idle"
         self.mic_tester = MicTester(self)
         self.mic_tester.level.connect(self._on_mic_test_level)
         self.mic_tester.failed.connect(self._on_mic_test_failed)
@@ -212,13 +222,18 @@ class MainWindow(QMainWindow):
         outer.setSpacing(10)
         outer.addLayout(self._build_header())
         outer.addWidget(self._build_banner())
+        outer.addWidget(self._build_alarm())
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.addTab(self._build_live_tab(), "直播")
         self.tabs.addTab(self._build_glossary_tab(), "术语表")
-        self.tabs.addTab(scrollable(self._build_voice_tab()), "音色")
-        self.tabs.addTab(scrollable(self._build_settings_tab()), "设置")
+        self.tabs.addTab(scrollable(self._build_phrases_tab()), "快捷话")
+        self._voice_page = scrollable(self._build_voice_tab())
+        self.tabs.addTab(self._voice_page, "音色")
+        self._settings_page = scrollable(self._build_settings_tab())
+        self.tabs.addTab(self._settings_page, "设置")
+        self._rebuild_phrases()
         outer.addWidget(self.tabs, 1)
         self.setCentralWidget(root)
         self.tabs.currentChanged.connect(lambda index: QTimer.singleShot(0, self._apply_saved_splits))
@@ -242,7 +257,7 @@ class MainWindow(QMainWindow):
         self._set_pill(self.comment_pill, "弹幕", "idle", "未连接")
         self._loading = False
         if not self.cfg["api_key"] or not self.cfg["workspace_id"]:
-            self.tabs.setCurrentIndex(3)
+            self.tabs.setCurrentWidget(self._settings_page)
         # 启动后悄悄查一次更新（开发版没有版本号，不查）
         if self.cfg["auto_check_update"] and updater.parse_version(VERSION):
             QTimer.singleShot(2500, lambda: self._check_update(manual=False))
@@ -351,6 +366,46 @@ class MainWindow(QMainWindow):
         row.addWidget(self.apply_btn)
         self.banner.hide()
         return self.banner
+
+    def _build_alarm(self) -> QFrame:
+        """直播中断线时的红色提醒条。"""
+        self.alarm = QFrame()
+        self.alarm.setObjectName("alarm")
+        row = QHBoxLayout(self.alarm)
+        row.setContentsMargins(14, 8, 8, 8)
+        self.alarm_label = QLabel("")
+        self.alarm_label.setWordWrap(True)
+        dismiss = QPushButton("知道了")
+        dismiss.clicked.connect(lambda: (self._alarms.clear(), self._show_alarms()))
+        row.addWidget(self.alarm_label, 1)
+        row.addWidget(dismiss)
+        self.alarm.hide()
+        return self.alarm
+
+    def _show_alarms(self) -> None:
+        self.alarm_label.setText("⚠ " + "　".join(self._alarms.values()))
+        self.alarm.setVisible(bool(self._alarms))
+
+    def _raise_alarm(self, source: str, text: str) -> None:
+        """source: "voice" 或 "comment"。亮红条、任务栏闪烁，需要时响一声。"""
+        self._alarms[source] = text
+        self._alarm_count += 1
+        self._show_alarms()
+        QApplication.alert(self, 0)
+        if self.alert_sound_box.isChecked():
+            self._beep()
+
+    def _clear_alarm(self, source: str) -> None:
+        if self._alarms.pop(source, None) is not None:
+            self._show_alarms()
+
+    def _beep(self) -> None:
+        try:
+            import winsound
+
+            winsound.MessageBeep(winsound.MB_ICONHAND)
+        except Exception:
+            QApplication.beep()
 
     def _set_pill(self, pill: QLabel, name: str, state: str, text: str) -> None:
         color = theme.STATE_COLORS.get(state, theme.MUTED)
@@ -477,6 +532,21 @@ class MainWindow(QMainWindow):
         control_layout.addWidget(self.output_hint)
         root.addWidget(control)
 
+        # 快捷话：一排按钮，点一下就用你的音色说出存好的英文（没有延时）
+        self.phrase_strip = QScrollArea()
+        self.phrase_strip.setWidgetResizable(True)
+        self.phrase_strip.setFrameShape(QFrame.NoFrame)
+        self.phrase_strip.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.phrase_strip.setFixedHeight(52)
+        holder = QWidget()
+        holder.setObjectName("phraseHolder")
+        self.phrase_strip.setObjectName("phraseStrip")
+        self.phrase_strip_layout = QHBoxLayout(holder)
+        self.phrase_strip_layout.setContentsMargins(0, 0, 0, 0)
+        self.phrase_strip_layout.setSpacing(8)
+        self.phrase_strip.setWidget(holder)
+        root.addWidget(self.phrase_strip)
+
         # 字幕 + 弹幕
         subtitles = self.subtitle_splitter = QSplitter(Qt.Vertical)
         self.src_view, self.src_partial, top = self._subtitle_pane("你说的中文", "开始翻译后，你说的话会显示在这里")
@@ -585,6 +655,183 @@ class MainWindow(QMainWindow):
         return frame
 
     # ------------------------------------------------------------------ 术语表
+    # ------------------------------------------------------------------ 快捷话
+    def _build_phrases_tab(self) -> QWidget:
+        page = QWidget()
+        root = QVBoxLayout(page)
+        root.setContentsMargins(0, 12, 0, 0)
+        frame, layout = make_card("快捷话")
+        layout.addWidget(muted(
+            "把直播里反复要说的话（欢迎、引导下单、感谢关注……）提前做成英文。直播时在「直播」页点一下就播放，"
+            "用的是你自己的音色，没有延时，也不再花翻译费用。\n"
+            "做法：先停止翻译，点「录一句新的」，用中文把这句话说一遍，软件把翻译出来的英文存下来。每做一句大约花几分钱。"
+        ))
+        row = QHBoxLayout()
+        self.phrase_record_btn = QPushButton("● 录一句新的")
+        self.phrase_record_btn.setObjectName("primary")
+        self.phrase_record_btn.clicked.connect(self._toggle_phrase_record)
+        self.phrase_cancel_btn = QPushButton("取消")
+        self.phrase_cancel_btn.setEnabled(False)
+        self.phrase_cancel_btn.clicked.connect(self.phrase_maker.cancel)
+        self.phrase_level = QProgressBar()
+        self.phrase_level.setRange(0, 100)
+        self.phrase_level.setTextVisible(False)
+        row.addWidget(self.phrase_record_btn)
+        row.addWidget(self.phrase_cancel_btn)
+        row.addWidget(self.phrase_level, 1)
+        layout.addLayout(row)
+        self.phrase_status = muted("")
+        self.phrase_heard = muted("")
+        layout.addWidget(self.phrase_status)
+        layout.addWidget(self.phrase_heard)
+        root.addWidget(frame)
+
+        frame, layout = make_card("已经做好的")
+        self.phrase_empty = muted("还没有快捷话。")
+        layout.addWidget(self.phrase_empty)
+        self.phrase_list_layout = QVBoxLayout()
+        self.phrase_list_layout.setSpacing(6)
+        layout.addLayout(self.phrase_list_layout)
+        layout.addWidget(muted("左边的文字是按钮上显示的名字，可以随便改。删除后不能恢复，需要的话重新录。"))
+        root.addWidget(frame)
+        root.addStretch(1)
+        return page
+
+    def _set_phrase_status(self, text: str, state: str = "idle") -> None:
+        self.phrase_status.setStyleSheet(f"color:{theme.STATE_COLORS.get(state, theme.MUTED)};")
+        self.phrase_status.setText(text)
+
+    def _rebuild_phrases(self) -> None:
+        """按设置里的快捷话，重画「直播」页的那排按钮和「快捷话」页的列表。"""
+        for layout in (self.phrase_strip_layout, self.phrase_list_layout):
+            while layout.count():
+                item = layout.takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.hide()
+                    widget.setParent(None)
+                    widget.deleteLater()
+        phrases = self.cfg["phrases"]
+        self.phrase_buttons: dict[str, QPushButton] = {}
+        self.phrase_strip.setVisible(bool(phrases))
+        self.phrase_empty.setVisible(not phrases)
+        caption = QLabel("快捷话")
+        caption.setObjectName("fieldLabel")
+        self.phrase_strip_layout.addWidget(caption)
+        for phrase in phrases:
+            pid = phrase["id"]
+            name = phrase["zh"] or phrase["en"] or "（未命名）"
+            button = QPushButton(name if len(name) <= 14 else name[:13] + "…")
+            button.setToolTip(f"{phrase['zh']}\n{phrase['en']}\n点一下就播放。")
+            button.clicked.connect(lambda _=False, p=pid: self._play_phrase(p))
+            self.phrase_strip_layout.addWidget(button)
+            self.phrase_buttons[pid] = button
+
+            line = QWidget()
+            row = QHBoxLayout(line)
+            row.setContentsMargins(0, 0, 0, 0)
+            edit = QLineEdit(phrase["zh"])
+            edit.setPlaceholderText("按钮上显示的名字")
+            edit.editingFinished.connect(lambda e=edit, p=pid: self._rename_phrase(p, e.text()))
+            english = muted(phrase["en"])
+            play = QPushButton("▶ 播放")
+            play.clicked.connect(lambda _=False, p=pid: self._play_phrase(p))
+            remove = QPushButton("删除")
+            remove.clicked.connect(lambda _=False, p=pid: self._delete_phrase(p))
+            row.addWidget(edit, 2)
+            row.addWidget(english, 3)
+            row.addWidget(play)
+            row.addWidget(remove)
+            self.phrase_list_layout.addWidget(line)
+        self.phrase_strip_layout.addStretch(1)
+
+    def _toggle_phrase_record(self) -> None:
+        if self.phrase_maker.is_running():
+            self.phrase_maker.finish()
+            self.phrase_record_btn.setEnabled(False)
+            self.phrase_record_btn.setText("正在收尾…")
+            return
+        if self.engine.is_running():
+            self._set_phrase_status("正在翻译中。请先到「直播」页停止翻译，再来录快捷话。", "fatal")
+            return
+        self._autosave()
+        cfg = self.cfg
+        if not cfg["api_key"] or (not cfg["workspace_id"] and not cfg["endpoint_override"]):
+            self._set_phrase_status("请先在「设置」里填写 API Key 和 Workspace ID。", "fatal")
+            return
+        if self.mic_tester.is_running():
+            self._toggle_mic_test()
+        self.phrase_heard.setText("")
+        self.phrase_record_btn.setText("■ 说完了")
+        self.phrase_cancel_btn.setEnabled(True)
+        self.phrase_maker.start(cfg)
+
+    def _on_phrase_status(self, state: str, message: str) -> None:
+        if state == "idle":
+            self.phrase_record_btn.setEnabled(True)
+            self.phrase_record_btn.setText("● 录一句新的")
+            self.phrase_cancel_btn.setEnabled(False)
+            self.phrase_level.setValue(0)
+            if self.phrase_status.text().startswith(("正在连接", "已连上")):
+                self._set_phrase_status("")
+            return
+        self._set_phrase_status(message, "live" if state == "listening" else "connecting")
+
+    def _on_phrase_text(self, zh: str, en: str) -> None:
+        self.phrase_heard.setText(f"听到：{zh}\n英文：{en}")
+
+    def _on_phrase_finished(self, mono, zh: str, en: str) -> None:
+        pid = f"p{int(time.time() * 1000)}"
+        try:
+            folder = config.phrases_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"{pid}.wav").write_bytes(voice_enroll.build_wav(mono, protocol.OUTPUT_RATE))
+        except OSError as exc:
+            self._set_phrase_status(f"保存失败：{exc}", "fatal")
+            return
+        self._phrase_audio[pid] = (mono, protocol.OUTPUT_RATE)
+        self.cfg["phrases"].append({"id": pid, "zh": zh, "en": en})
+        self._autosave()
+        self._rebuild_phrases()
+        self._set_phrase_status(f"已保存（{mono.size / protocol.OUTPUT_RATE:.1f} 秒）：{en or zh}。点下面的「播放」听一下，不满意就删掉重录。", "live")
+
+    def _rename_phrase(self, pid: str, name: str) -> None:
+        for phrase in self.cfg["phrases"]:
+            if phrase["id"] == pid and phrase["zh"] != name.strip():
+                phrase["zh"] = name.strip()
+                self._autosave()
+                QTimer.singleShot(0, self._rebuild_phrases)
+
+    def _delete_phrase(self, pid: str) -> None:
+        self.cfg["phrases"] = [p for p in self.cfg["phrases"] if p["id"] != pid]
+        self._phrase_audio.pop(pid, None)
+        try:
+            (config.phrases_dir() / f"{pid}.wav").unlink(missing_ok=True)
+        except OSError:
+            pass
+        self._autosave()
+        self._rebuild_phrases()
+
+    def _play_phrase(self, pid: str) -> None:
+        """翻译进行中：送到直播输出和监听耳机。没在翻译：只在本机放出来听。"""
+        phrase = next((p for p in self.cfg["phrases"] if p["id"] == pid), None)
+        if phrase is None:
+            return
+        try:
+            if pid not in self._phrase_audio:
+                self._phrase_audio[pid] = voice_enroll.read_wav((config.phrases_dir() / f"{pid}.wav").read_bytes())
+            mono, rate = self._phrase_audio[pid]
+            name = phrase["en"] or phrase["zh"]
+            if self.engine.play_clip(mono, rate):
+                self.status_label.setText(f"正在播放快捷话：{name}")
+            else:
+                self.preview.play(mono, rate, self.monitor_box.currentData() or "")
+                self._set_note(f"翻译还没开始，只在本机试听：{name}", "idle")
+        except (OSError, ValueError):
+            self._set_note("这句快捷话的声音文件找不到了，请删掉重录。", "fatal")
+        except audio.AudioError as exc:
+            self._set_note(str(exc), "fatal")
+
     def _build_glossary_tab(self) -> QWidget:
         page = QWidget()
         root = QVBoxLayout(page)
@@ -854,6 +1101,16 @@ class MainWindow(QMainWindow):
         hotkey_row.addLayout(field("原声直通的快捷键", self.hotkey_box))
         hotkey_row.addWidget(self.hotkey_status, 1, Qt.AlignBottom)
         layout.addLayout(hotkey_row)
+        alert_row = QHBoxLayout()
+        self.alert_sound_box = QCheckBox("直播中翻译或弹幕断线时，响提示音提醒我")
+        self.alert_sound_box.setChecked(self.cfg["alert_sound"])
+        self.alert_sound_box.toggled.connect(self._changed)
+        alert_test = QPushButton("试听提示音")
+        alert_test.clicked.connect(self._beep)
+        alert_row.addWidget(self.alert_sound_box, 1)
+        alert_row.addWidget(alert_test)
+        layout.addLayout(alert_row)
+        layout.addWidget(muted("断线时窗口顶部还会出现红色提醒条、任务栏图标闪烁。提示音走电脑的默认播放设备，不会进直播。"))
         root.addWidget(frame)
 
         frame, layout = make_card("费用估算与创建音色（一般不用改）")
@@ -1199,7 +1456,7 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.Yes:
                 return
         self._updating = True
-        self.tabs.setCurrentIndex(3)
+        self.tabs.setCurrentWidget(self._settings_page)
         self.install_update_btn.setEnabled(False)
         self.check_update_btn.setEnabled(False)
         self.update_btn.setEnabled(False)
@@ -1274,6 +1531,7 @@ class MainWindow(QMainWindow):
             cfg["voice_mode"] = "clone_once"
         cfg["output_gain"] = self.gain_slider.value() / 100.0
         cfg["mic_boost"] = self.boost_slider.value() / 100.0
+        cfg["alert_sound"] = self.alert_sound_box.isChecked()
         cfg["mic_sensitivity"] = self.sensitivity_box.currentData() or "standard"
         cfg["tiktok_username"] = self.username_edit.text().strip().lstrip("@")
         cfg["text_model"] = self.text_model_edit.text().strip() or "qwen3.5-flash"
@@ -1480,11 +1738,11 @@ class MainWindow(QMainWindow):
         self._autosave()
         cfg = self.cfg
         if not cfg["api_key"] or (not cfg["workspace_id"] and not cfg["endpoint_override"]):
-            self.tabs.setCurrentIndex(3)
+            self.tabs.setCurrentWidget(self._settings_page)
             QMessageBox.information(self, APP_TITLE, "请先在「设置」里填写 API Key 和 Workspace ID。")
             return
         if cfg["voice_mode"] == "voice_id" and not cfg["voice_id"]:
-            self.tabs.setCurrentIndex(2)
+            self.tabs.setCurrentWidget(self._voice_page)
             QMessageBox.information(self, APP_TITLE, "你选择了「使用已创建好的音色」，但还没有填音色 ID。")
             return
         self._stop_mic_test_quietly()  # 麦克风要让给翻译用
@@ -1668,7 +1926,14 @@ class MainWindow(QMainWindow):
         self._set_pill(self.voice_pill, "语音", state, short)
 
     def _on_status(self, state: str, message: str) -> None:
+        previous = self._state
         self._set_state(state, message)
+        if state == "reconnecting" and previous == "live":
+            self._raise_alarm("voice", "语音翻译断开了，正在自动重连，这段时间观众听不到英文。")
+        elif state == "fatal" and previous in ("live", "reconnecting"):
+            self._raise_alarm("voice", "语音翻译已中断，需要处理后重新点「开始翻译」。")
+        elif state in ("live", "stopped"):
+            self._clear_alarm("voice")
         if state in ("stopped", "fatal"):
             self._set_running_ui(False)
             self.src_partial.setText("")
@@ -1751,6 +2016,11 @@ class MainWindow(QMainWindow):
         if state == "translating":
             self._update_translate_status()
             return
+        was_live, self._comment_state = self._comment_state == "live", state
+        if was_live and state in ("reconnecting", "fatal"):
+            self._raise_alarm("comment", "弹幕断开了，暂时看不到新的弹幕。" + ("正在自动重连。" if state == "reconnecting" else ""))
+        elif state in ("live", "stopped"):
+            self._clear_alarm("comment")
         color = theme.STATE_COLORS.get(state, theme.MUTED)
         self.comment_status.setStyleSheet(f"color:{color};")
         self.comment_status.setText(message)
@@ -1857,6 +2127,8 @@ class MainWindow(QMainWindow):
         self.hotkey.close()
         self.preview.stop()
         self.mic_tester.stop()
+        self.phrase_maker.cancel()
+        self.phrase_maker.wait(3.0)
         if self.recorder.is_recording():
             self.recorder.stop()
         if self.engine.is_running():

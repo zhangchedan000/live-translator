@@ -15,6 +15,7 @@ class StubEngine:
         self.running = False
         self.gain = None
         self.mic_boost = None
+        self.clips = []
         self.passthrough = None
         self.started_with = None
         self.reconfigured_with = None
@@ -34,6 +35,11 @@ class StubEngine:
 
     def set_gain(self, gain):
         self.gain = gain
+
+    def play_clip(self, mono, rate):
+        if self.running:
+            self.clips.append((mono.size, rate))
+        return self.running
 
     def set_mic_boost(self, boost):
         self.mic_boost = boost
@@ -201,7 +207,7 @@ def test_start_without_account_goes_to_settings(window, monkeypatch):
     shown = []
     monkeypatch.setattr(QMessageBox, "information", lambda *a: shown.append(a[2]))
     window._toggle_run()
-    assert window.engine.started_with is None and window.tabs.currentIndex() == 3 and "API Key" in shown[0]
+    assert window.engine.started_with is None and window.tabs.currentWidget() is window._settings_page and "API Key" in shown[0]
 
 
 # ---------------------------------------------------------------- 立即生效的控件
