@@ -345,7 +345,7 @@ def test_window_size_and_dividers_are_remembered(window, tmp_path):
     app = QApplication.instance()
     w = window
     w.tabs.setCurrentIndex(0)
-    w.resize(w.width(), 707)
+    w.resize(980, 707)  # 用最小宽度：测试环境的假屏幕很小，恢复时宽度会被限制到这个值
     import time as _time
     for _ in range(100):
         app.processEvents()
@@ -353,13 +353,15 @@ def test_window_size_and_dividers_are_remembered(window, tmp_path):
             break
         _time.sleep(0.01)
     assert w._splits_applied and w._save_timer.isActive()  # 改窗口大小会触发自动保存
+    default_left = w.main_splitter.sizes()[0]
     total = sum(w.main_splitter.sizes())
-    w.main_splitter.setSizes([total * 3 // 4, total - total * 3 // 4])
+    w.main_splitter.setSizes([total // 4, total - total // 4])  # 把弹幕区拖宽
     sub_total = sum(w.subtitle_splitter.sizes())
     w.subtitle_splitter.setSizes([sub_total // 4, sub_total - sub_total // 4])
     app.processEvents()
+    w.main_splitter.splitterMoved.emit(0, 1)  # 用户拖动分隔条时软件收到的就是这个通知
     main_before, sub_before = w.main_splitter.sizes(), w.subtitle_splitter.sizes()
-    assert main_before[0] > main_before[1] + 100  # 左边明显更宽，和默认（右边略宽）不同
+    assert default_left - main_before[0] > 60  # 确实和默认位置不一样了
 
     # 切到别的页再关：这时分隔条读出来是 0，不能把刚才记住的位置冲掉
     w.tabs.setCurrentIndex(3)
@@ -383,7 +385,7 @@ def test_window_size_and_dividers_are_remembered(window, tmp_path):
     left, right = again.main_splitter.sizes()
     top, bottom = again.subtitle_splitter.sizes()
     assert abs(left - main_before[0]) <= 6 and abs(top - sub_before[0]) <= 6  # 还是我调好的位置，不是默认的
-    assert left > right + 100
+    assert default_left - left > 60
     again.close()
 
 

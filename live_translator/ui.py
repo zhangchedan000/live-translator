@@ -259,22 +259,31 @@ class MainWindow(QMainWindow):
         super().showEvent(event)
         QTimer.singleShot(0, self._apply_saved_splits)
 
+    def _remember_splits(self, *args) -> None:
+        """把分隔条当前的位置记到设置里。
+
+        只在「直播」页显示着、并且上次的位置已经恢复之后才记：页面没显示时尺寸读出来是 0，
+        还没恢复时读到的是默认位置，这两种情况都不能拿来覆盖之前记住的位置。
+        """
+        if not self._splits_applied or self.tabs.currentIndex() != 0:
+            return
+        for splitter, key in ((self.main_splitter, "split_main"), (self.subtitle_splitter, "split_subtitles")):
+            sizes = splitter.sizes()
+            if sizes and all(size > 0 for size in sizes):
+                self.cfg[key] = sizes
+        self._changed()
+
     def _window_state(self) -> dict:
-        state = {
+        self._remember_splits()
+        return {
             "window_geometry": bytes(self.saveGeometry().toBase64()).decode("ascii"),
             "window_maximized": self.isMaximized(),
         }
-        # 「直播」页没显示出来的时候分隔条的尺寸读出来是 0，这时不能拿它覆盖之前记住的位置
-        # 另外，上次的位置还没恢复出来之前也不能保存，否则会把默认位置存进去
-        if self._splits_applied and self.tabs.currentIndex() == 0:
-            for splitter, key in ((self.main_splitter, "split_main"), (self.subtitle_splitter, "split_subtitles")):
-                sizes = splitter.sizes()
-                if sizes and all(size > 0 for size in sizes):
-                    state[key] = sizes
-        return state
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        if not getattr(self, "_loading", True):
+            self._remember_splits()
         self._changed()
 
     def moveEvent(self, event) -> None:
@@ -424,7 +433,7 @@ class MainWindow(QMainWindow):
         splitter.setSizes([540, 660])  # 默认左右差不多各一半，弹幕略宽
         root.addWidget(splitter, 1)
         for bar in (splitter, subtitles):
-            bar.splitterMoved.connect(self._changed)  # 拖动分隔条后记住位置
+            bar.splitterMoved.connect(self._remember_splits)  # 拖动分隔条后马上记住位置
         return page
 
     def _subtitle_pane(self, title: str, placeholder: str):
