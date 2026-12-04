@@ -284,21 +284,27 @@ class MicTester(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._capture = None
+        self.blocks = 0  # 这次测试里声卡送来了多少块数据；一直是 0 说明设备根本没在工作
+        self.device: dict | None = None  # 这次测试用的是哪个设备
 
     def is_running(self) -> bool:
         return self._capture is not None
 
+    def _on_audio(self, mono: np.ndarray) -> None:
+        self.blocks += 1
+        self.level.emit(float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0)
+
     def start(self, device_name: str) -> bool:
         self.stop()
+        self.blocks = 0
         inputs, _ = audio.list_devices()
         mic = audio.find_device(inputs, device_name)
         if mic is None:
             self.failed.emit("找不到麦克风。请检查设备是否接好，然后点「刷新设备」重新选择。")
             return False
+        self.device = mic
         try:
-            self._capture = audio.Capture(
-                mic, lambda mono: self.level.emit(float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0)
-            )
+            self._capture = audio.Capture(mic, self._on_audio)
         except audio.AudioError as exc:
             self.failed.emit(str(exc))
             return False

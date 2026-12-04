@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import collections
 import html
+import math
 import os
 import threading
 import time
@@ -112,6 +113,14 @@ def scrollable(page: QWidget) -> QScrollArea:
     page.setObjectName("scrollPage")
     area.setWidget(page)
     return area
+
+
+def level_percent(rms: float) -> int:
+    """把音量换算成音量条的百分比。按分贝算（-60 分贝是 0，满幅是 100），小声音也能看得出来在动。"""
+    if rms <= 0.0:
+        return 0
+    decibels = 20.0 * math.log10(max(rms, 1e-6))
+    return max(0, min(100, int(round((decibels + 60.0) / 60.0 * 100.0))))
 
 
 def clock(seconds: float) -> str:
@@ -1266,7 +1275,7 @@ class MainWindow(QMainWindow):
             return
         if self.engine.is_running():
             self.mic_test_btn.setChecked(False)
-            self._set_state(self._state, "翻译进行中，音量条已经在显示麦克风的声音了。")
+            self._set_note("翻译进行中，音量条已经在显示麦克风的声音了。", self._state)
             return
         if self.recorder.is_recording():
             self.mic_test_btn.setChecked(False)
@@ -1279,7 +1288,7 @@ class MainWindow(QMainWindow):
         self.mic_test_btn.setText("停止测试")
         self.input_box.setEnabled(False)
         self._mic_test_timer.start(self.MIC_TEST_SECONDS * 1000)
-        self._set_state("connecting", f"正在测试麦克风：对着它说话，看音量条动不动（{self.MIC_TEST_SECONDS} 秒后自动停）")
+        self._set_note(f"正在测试麦克风：对着它说话，看音量条动不动（{self.MIC_TEST_SECONDS} 秒后自动停）", "connecting")
 
     def _stop_mic_test_quietly(self) -> None:
         """要开始翻译或录音了：停掉测试，不显示测试结论。"""
@@ -1297,15 +1306,31 @@ class MainWindow(QMainWindow):
         self.mic_test_btn.setChecked(False)
         self.mic_test_btn.setText("测试麦克风")
         self.input_box.setEnabled(not self.engine.is_running())
-        if self._mic_test_peak >= 0.02:
-            self._set_state("idle", "麦克风测试结束：收音正常。")
-        elif self._mic_test_peak >= 0.004:
-            self._set_state("idle", "麦克风测试结束：收到了声音，但偏小。请离麦克风近一点，或到 Windows 声音设置里调大麦克风音量。")
+        blocks = self.mic_tester.blocks
+        device = self.mic_tester.device or {}
+        peak = self._mic_test_peak
+        loudness = f"{20.0 * math.log10(peak):.0f} 分贝" if peak > 0 else "完全静音"
+        # 这一行是给排查问题用的：遇到收不到声音时把它截图发出来，就能看出是哪一环的问题
+        detail = (
+            f"\n诊断信息：{device.get('name', '?')} · {device.get('rate', '?')}Hz · {device.get('channels', '?')} 声道 · "
+            f"收到 {blocks} 块数据 · 最大音量 {loudness}"
+        )
+        self._mic_test_detail = detail
+        if blocks == 0:
+            self._set_note(
+                "麦克风测试结束：设备打开了，但没有送来任何数据。可能被别的程序独占，或者设备已断开。"
+                "请重新插拔麦克风，点「刷新设备」后再试。" + detail, "fatal",
+            )
+        elif self._mic_test_peak >= 0.02:
+            self._set_note("麦克风测试结束：收音正常。" + detail, "live")
+        elif self._mic_test_peak >= 0.002:
+            self._set_note(
+                "麦克风测试结束：收到了声音，但偏小。请离麦克风近一点，或到 Windows 声音设置里调大麦克风音量。" + detail, "warning"
+            )
         else:
-            self._set_state(
-                "idle",
-                "麦克风测试结束：没有收到声音。请检查是否选对了麦克风、麦克风有没有静音，"
-                "以及 Windows 设置 → 隐私和安全性 → 麦克风 里是否允许桌面应用访问。",
+            self._set_note(
+                "麦克风测试结束：设备在工作，但收到的是静音。请检查是否选对了麦克风、麦克风或发射器有没有开机和静音，"
+                "以及 Windows 设置 → 隐私和安全性 → 麦克风 里是否允许桌面应用访问。" + detail, "fatal",
             )
 
     def _on_mic_test_level(self, rms: float) -> None:
@@ -1316,7 +1341,7 @@ class MainWindow(QMainWindow):
             self._on_level(0.0)
 
     def _on_mic_test_failed(self, message: str) -> None:
-        self._set_state("fatal", message)
+        self._set_note(message, "fatal")
 
     # ------------------------------------------------------------------ 语音翻译
     def _toggle_run(self) -> None:
@@ -1426,7 +1451,7 @@ class MainWindow(QMainWindow):
             self._set_record_status(f"正在录音 {seconds:.0f} / {voice_enroll.MAX_SECONDS:.0f} 秒… 请朗读下面这段话", "live")
 
     def _on_record_level(self, rms: float) -> None:
-        self.record_level.setValue(max(0, min(100, int(rms * 400))))
+        self.record_level.setValue(level_percent(rms))
 
     def _on_record_failed(self, message: str) -> None:
         self.record_btn.setText("● 录一段声音")
@@ -1487,6 +1512,11 @@ class MainWindow(QMainWindow):
         self.create_voice_btn.setEnabled(self._recording is not None)
         self._set_record_status(message, "fatal")
 
+    def _set_note(self, message: str, color_state: str = "idle") -> None:
+        """只改状态那一行的文字和圆点颜色，不改语音翻译的状态（测试麦克风等用）。"""
+        self.status_dot.setStyleSheet(f"color:{theme.STATE_COLORS.get(color_state, theme.MUTED)}; font-size:14pt;")
+        self.status_label.setText(message)
+
     def _set_state(self, state: str, message: str) -> None:
         self._state = state
         self.status_dot.setStyleSheet(f"color:{theme.STATE_COLORS.get(state, theme.MUTED)}; font-size:14pt;")
@@ -1524,7 +1554,7 @@ class MainWindow(QMainWindow):
         view.moveCursor(QTextCursor.End)
 
     def _on_level(self, rms: float) -> None:
-        self.level_bar.setValue(max(0, min(100, int(rms * 400))))
+        self.level_bar.setValue(level_percent(rms))
 
     def _tick(self) -> None:
         if self.engine.is_running() and self._state in ("live", "reconnecting", "connecting"):

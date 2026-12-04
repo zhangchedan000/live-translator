@@ -365,6 +365,7 @@ def test_mic_test_shows_level_without_translating(window, monkeypatch):  # noqa:
     w.mic_test_btn.click()
     assert w.mic_tester.is_running() and w.mic_test_btn.text() == "停止测试" and not w.input_box.isEnabled()
     assert "正在测试麦克风" in w.status_label.text()
+    assert "连接中" not in w.voice_pill.text()  # 只是测麦克风，不能显示成语音翻译在连接
     pump(0.3)
     assert w.level_bar.value() > 30  # 音量条在动
     assert w.engine.started_with is None  # 没有开始翻译，不花钱
@@ -398,7 +399,7 @@ def test_mic_test_reports_silence_and_stops_itself(window, monkeypatch):  # noqa
     w.mic_test_btn.click()
     pump(0.6)  # 到时间自己停
     assert not w.mic_tester.is_running() and not w.mic_test_btn.isChecked()
-    assert "没有收到声音" in w.status_label.text() and "隐私" in w.status_label.text()
+    assert "收到的是静音" in w.status_label.text() and "隐私" in w.status_label.text()
 
 
 def test_mic_test_gives_way_to_translation_and_reports_missing_mic(window, monkeypatch):  # noqa: F811
@@ -420,3 +421,49 @@ def test_mic_test_gives_way_to_translation_and_reports_missing_mic(window, monke
     w.mic_test_btn.click()
     assert not w.mic_tester.is_running() and not w.mic_test_btn.isChecked()
     assert "找不到麦克风" in w.status_label.text()
+
+
+def test_level_meter_shows_quiet_sounds():
+    from live_translator.ui import level_percent
+
+    assert level_percent(0.0) == 0 and level_percent(0.0005) == 0
+    assert 20 <= level_percent(0.005) <= 30   # 很小的声音也看得出在动（旧的算法这里只有 2%）
+    assert 55 <= level_percent(0.05) <= 60    # 正常说话
+    assert level_percent(1.0) == 100 and level_percent(5.0) == 100
+    values = [level_percent(v) for v in (0.001, 0.003, 0.01, 0.03, 0.1, 0.3)]
+    assert values == sorted(values) and len(set(values)) == len(values)
+
+
+def test_mic_test_tells_quiet_from_dead_device(window, monkeypatch):  # noqa: F811
+    import numpy as _np
+    import threading
+
+    def capture_with(amplitude, send=True):
+        class Capture(PulseCapture):
+            def __init__(self, device, on_audio):
+                self.rate, self.closed, self._alive = device["rate"], False, True
+                block = _np.full(4800, amplitude, dtype=_np.float32)
+
+                def loop():
+                    while self._alive and send:
+                        on_audio(block)
+                        time.sleep(0.002)
+
+                threading.Thread(target=loop, daemon=True).start()
+        return Capture
+
+    w = window
+    mic_setup(monkeypatch, capture_with(0.006))
+    w.mic_test_btn.click()
+    pump(0.2)
+    assert w.level_bar.value() > 15  # 偏小的声音，音量条也有显示
+    w.mic_test_btn.click()
+    assert "偏小" in w.status_label.text()
+    # 结论后面带着排查用的数据
+    assert "诊断信息：Mic · 48000Hz · 1 声道" in w.status_label.text() and "-44 分贝" in w.status_label.text()
+
+    mic_setup(monkeypatch, capture_with(0.0, send=False))
+    w.mic_test_btn.click()
+    pump(0.2)
+    w.mic_test_btn.click()
+    assert "没有送来任何数据" in w.status_label.text() and "收到 0 块数据" in w.status_label.text()
