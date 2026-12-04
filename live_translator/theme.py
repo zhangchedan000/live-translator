@@ -36,7 +36,9 @@ STATE_COLORS = {
 
 def _draw_icon(name: str, painter_fn, size: int = 16) -> str:
     """把小图标画成图片存到临时目录，样式表里引用。"""
-    folder = Path(tempfile.gettempdir()) / "LiveTranslator-ui"
+    from . import config
+
+    folder = config.cache_dir() / "ui"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{name}.png"
     pixmap = QPixmap(size, size)

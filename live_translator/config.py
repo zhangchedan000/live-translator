@@ -61,10 +61,35 @@ DEFAULTS: dict = {
 }
 
 
-def config_dir() -> Path:
+def default_config_dir() -> Path:
     base = os.environ.get("APPDATA")
     root = Path(base) if base else Path.home() / ".config"
     return root / APP_NAME
+
+
+def _pointer_path() -> Path:
+    """一个只有一行字的小文件，记着用户把数据文件夹改到了哪里。它本身只能留在默认位置，否则启动时找不到。"""
+    return default_config_dir() / "location.txt"
+
+
+def custom_data_dir() -> Path | None:
+    """用户自己指定的数据文件夹；没指定过返回 None。"""
+    try:
+        text = _pointer_path().read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return Path(text) if text else None
+
+
+def data_dir_description() -> str:
+    custom = custom_data_dir()
+    if custom is not None:
+        return str(custom)
+    return f"默认位置（设置在 {default_config_dir()}，日志在 {Path.home() / 'Documents' / APP_NAME}）"
+
+
+def config_dir() -> Path:
+    return custom_data_dir() or default_config_dir()
 
 
 def config_path() -> Path:
@@ -72,7 +97,79 @@ def config_path() -> Path:
 
 
 def log_dir() -> Path:
-    return Path.home() / "Documents" / APP_NAME / "logs"
+    custom = custom_data_dir()
+    return custom / "logs" if custom is not None else Path.home() / "Documents" / APP_NAME / "logs"
+
+
+def cache_dir() -> Path:
+    """下载的更新包、界面用的小图标等临时文件放这里。指定了数据文件夹就跟着走，不再占 C 盘。"""
+    custom = custom_data_dir()
+    if custom is not None:
+        return custom / "cache"
+    import tempfile
+
+    return Path(tempfile.gettempdir()) / APP_NAME
+
+
+class DataDirError(Exception):
+    """给用户看的中文报错。"""
+
+
+def move_data_dir(target: Path | None) -> None:
+    """把设置和日志搬到新的文件夹（target=None 表示搬回默认位置），之后都存在新位置。
+
+    先确认新位置能写，再搬文件，最后才改"位置记录"。中途失败的话位置不变，原来的文件还在。
+    """
+    old_config, old_logs = config_path(), log_dir()
+    if target is not None:
+        target = Path(target)
+        new_config, new_logs = target / "config.json", target / "logs"
+    else:
+        new_config = default_config_dir() / "config.json"
+        new_logs = Path.home() / "Documents" / APP_NAME / "logs"
+    if new_config == old_config:
+        return
+    try:
+        new_logs.mkdir(parents=True, exist_ok=True)
+        probe = new_config.parent / ".write-test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as exc:
+        raise DataDirError(f"这个文件夹不能写入，请换一个：{exc}") from exc
+
+    import shutil
+
+    try:
+        if old_config.exists():
+            shutil.copy2(old_config, new_config)
+        if old_logs.is_dir():
+            for item in old_logs.iterdir():
+                if item.is_file() and not (new_logs / item.name).exists():
+                    shutil.copy2(item, new_logs / item.name)
+    except OSError as exc:
+        raise DataDirError(f"搬文件时出错，位置没有改动：{exc}") from exc
+
+    pointer = _pointer_path()
+    try:
+        if target is None:
+            pointer.unlink(missing_ok=True)
+        else:
+            pointer.parent.mkdir(parents=True, exist_ok=True)
+            pointer.write_text(str(target), encoding="utf-8")
+    except OSError as exc:
+        raise DataDirError(f"记录新位置时出错，位置没有改动：{exc}") from exc
+
+    # 新位置已经生效：把旧位置的文件清掉（设置文件里有密钥，不留两份）。清不掉也不影响使用。
+    try:
+        old_config.unlink(missing_ok=True)
+        if old_logs.is_dir():
+            for item in old_logs.iterdir():
+                if item.is_file() and (new_logs / item.name).exists():
+                    item.unlink()
+            if not any(old_logs.iterdir()):
+                old_logs.rmdir()
+    except OSError:
+        pass
 
 
 def load(path: Path | None = None) -> dict:

@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -836,17 +837,34 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.update_status)
         root.addWidget(frame)
 
-        frame, layout = make_card("文件")
+        frame, layout = make_card("文件保存位置")
+        self.data_dir_label = QLabel("")
+        self.data_dir_label.setWordWrap(True)
+        self.data_dir_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.data_dir_label)
         row = QHBoxLayout()
+        change_btn = QPushButton("更改位置…")
+        change_btn.setObjectName("accent")
+        change_btn.clicked.connect(self._choose_data_dir)
+        self.reset_dir_btn = QPushButton("恢复默认位置")
+        self.reset_dir_btn.clicked.connect(lambda: self._move_data_dir(None))
         log_btn = QPushButton("打开日志文件夹")
         log_btn.clicked.connect(lambda: self._open_folder(config.log_dir()))
         cfg_btn = QPushButton("打开设置文件夹")
         cfg_btn.clicked.connect(lambda: self._open_folder(config.config_dir()))
+        row.addWidget(change_btn)
+        row.addWidget(self.reset_dir_btn)
         row.addWidget(log_btn)
         row.addWidget(cfg_btn)
         row.addStretch(1)
         layout.addLayout(row)
-        layout.addWidget(muted("所有修改都会自动保存在这台电脑上，不会上传到别处。每场翻译的中英文记录保存在日志文件夹。"))
+        self.data_dir_status = muted(
+            "这里存的是设置、术语表、每场的中英文日志和下载的更新包。点「更改位置」可以搬到别的盘，已有的文件会一起搬过去。"
+            "所有内容只保存在这台电脑上，不会上传。\n"
+            "软件本身装在哪个盘是安装时选的：重新运行安装包，在选择安装位置那一步改成别的盘即可。"
+        )
+        layout.addWidget(self.data_dir_status)
+        self._show_data_dir()
         root.addWidget(frame)
         root.addStretch(1)
 
@@ -1031,6 +1049,34 @@ class MainWindow(QMainWindow):
         self.test_status.setStyleSheet(f"color:{color};")
         self.test_status.setText(text)
 
+    # ------------------------------------------------------------------ 文件保存位置
+    def _show_data_dir(self) -> None:
+        self.data_dir_label.setText("当前位置：" + config.data_dir_description())
+        self.reset_dir_btn.setEnabled(config.custom_data_dir() is not None)
+
+    def _choose_data_dir(self) -> None:
+        start = str(config.custom_data_dir() or "")
+        chosen = QFileDialog.getExistingDirectory(self, "选择保存设置和日志的文件夹", start)
+        if chosen:
+            self._move_data_dir(os.path.join(chosen, "LiveTranslator数据"))
+
+    def _move_data_dir(self, target) -> None:
+        if self.engine.is_running() or self.comment_engine.is_running() or self.recorder.is_recording():
+            self.data_dir_status.setStyleSheet(f"color:{theme.WARNING};")
+            self.data_dir_status.setText("请先停止翻译、断开弹幕，再更改保存位置。")
+            return
+        self._autosave()  # 先把当前的设置落盘，再搬
+        try:
+            config.move_data_dir(target)
+        except config.DataDirError as exc:
+            self.data_dir_status.setStyleSheet(f"color:{theme.DANGER};")
+            self.data_dir_status.setText(str(exc))
+            return
+        self._autosave()  # 在新位置再存一次，确认能写
+        self._show_data_dir()
+        self.data_dir_status.setStyleSheet(f"color:{theme.SUCCESS};")
+        self.data_dir_status.setText("已更改。设置和日志已经搬到新位置，以后都保存在这里。")
+
     # ------------------------------------------------------------------ 更新
     def _set_update_status(self, text: str, state: str = "idle") -> None:
         self.update_status.setStyleSheet(f"color:{theme.STATE_COLORS.get(state, theme.MUTED)};")
@@ -1098,7 +1144,9 @@ class MainWindow(QMainWindow):
 
         def work() -> None:
             try:
-                path = updater.download(release, progress=self._update.progress.emit)
+                path = updater.download(
+                    release, progress=self._update.progress.emit, folder=config.cache_dir() / "update"
+                )
                 self._update.downloaded.emit(str(path))
             except updater.UpdateError as exc:
                 self._update.failed.emit(str(exc))
