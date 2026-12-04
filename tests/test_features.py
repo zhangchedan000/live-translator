@@ -341,3 +341,82 @@ def test_cannot_record_while_translating(window):  # noqa: F811
     window.engine.running = True
     window._toggle_record()
     assert "先停止翻译" in window.record_status.text() and not window.recorder.is_recording()
+
+
+# ---------------------------------------------------------------- 测试麦克风（不用开始翻译）
+def mic_setup(monkeypatch, capture_class):
+    mic = {"index": 0, "name": "Mic", "rate": 48000, "channels": 1}
+    monkeypatch.setattr(audio, "list_devices", lambda rescan=False: ([mic], []))
+    monkeypatch.setattr(audio, "Capture", capture_class)
+
+
+def pump(seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        app().processEvents()
+        time.sleep(0.005)
+
+
+def test_mic_test_shows_level_without_translating(window, monkeypatch):  # noqa: F811
+    w = window
+    PulseCapture.instances.clear()
+    mic_setup(monkeypatch, PulseCapture)
+    assert w.level_bar.value() == 0
+    w.mic_test_btn.click()
+    assert w.mic_tester.is_running() and w.mic_test_btn.text() == "停止测试" and not w.input_box.isEnabled()
+    assert "正在测试麦克风" in w.status_label.text()
+    pump(0.3)
+    assert w.level_bar.value() > 30  # 音量条在动
+    assert w.engine.started_with is None  # 没有开始翻译，不花钱
+    w.mic_test_btn.click()
+    pump(0.05)
+    assert not w.mic_tester.is_running() and PulseCapture.instances[0].closed
+    assert w.mic_test_btn.text() == "测试麦克风" and w.input_box.isEnabled() and w.level_bar.value() == 0
+    assert "收音正常" in w.status_label.text()
+
+
+def test_mic_test_reports_silence_and_stops_itself(window, monkeypatch):  # noqa: F811
+    import numpy as _np
+    import threading
+
+    class SilentCapture(PulseCapture):
+        def __init__(self, device, on_audio):
+            self.rate, self.closed, self._alive = device["rate"], False, True
+            PulseCapture.instances.append(self)
+            block = _np.zeros(4800, dtype=_np.float32)
+
+            def loop():
+                while self._alive:
+                    on_audio(block)
+                    time.sleep(0.002)
+
+            threading.Thread(target=loop, daemon=True).start()
+
+    w = window
+    mic_setup(monkeypatch, SilentCapture)
+    monkeypatch.setattr(type(w), "MIC_TEST_SECONDS", 0.2)
+    w.mic_test_btn.click()
+    pump(0.6)  # 到时间自己停
+    assert not w.mic_tester.is_running() and not w.mic_test_btn.isChecked()
+    assert "没有收到声音" in w.status_label.text() and "隐私" in w.status_label.text()
+
+
+def test_mic_test_gives_way_to_translation_and_reports_missing_mic(window, monkeypatch):  # noqa: F811
+    w = window
+    PulseCapture.instances.clear()
+    mic_setup(monkeypatch, PulseCapture)
+    w.key_edit.setText("sk-abc")
+    w.workspace_edit.setText("ws-1")
+    w.mic_test_btn.click()
+    assert w.mic_tester.is_running()
+    w._toggle_run()  # 开始翻译：测试自动停，把麦克风让出来
+    assert not w.mic_tester.is_running() and PulseCapture.instances[0].closed and w.engine.running
+    assert not w.mic_test_btn.isEnabled()
+    w._toggle_run()
+    w._on_status("stopped", "已停止")
+    assert w.mic_test_btn.isEnabled()
+
+    monkeypatch.setattr(audio, "list_devices", lambda rescan=False: ([], []))
+    w.mic_test_btn.click()
+    assert not w.mic_tester.is_running() and not w.mic_test_btn.isChecked()
+    assert "找不到麦克风" in w.status_label.text()

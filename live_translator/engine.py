@@ -275,6 +275,42 @@ class Recorder(QObject):
         self.finished.emit(mono[: int(rate * self.max_seconds)], rate)
 
 
+class MicTester(QObject):
+    """不开始翻译也能看麦克风有没有收到声音。只读音量，不录音、不上传。"""
+
+    level = Signal(float)
+    failed = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._capture = None
+
+    def is_running(self) -> bool:
+        return self._capture is not None
+
+    def start(self, device_name: str) -> bool:
+        self.stop()
+        inputs, _ = audio.list_devices()
+        mic = audio.find_device(inputs, device_name)
+        if mic is None:
+            self.failed.emit("找不到麦克风。请检查设备是否接好，然后点「刷新设备」重新选择。")
+            return False
+        try:
+            self._capture = audio.Capture(
+                mic, lambda mono: self.level.emit(float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0)
+            )
+        except audio.AudioError as exc:
+            self.failed.emit(str(exc))
+            return False
+        return True
+
+    def stop(self) -> None:
+        capture, self._capture = self._capture, None
+        if capture is not None:
+            capture.close()
+            self.level.emit(0.0)
+
+
 class Preview:
     """把一段录音放出来听一听。"""
 

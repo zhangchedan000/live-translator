@@ -50,7 +50,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import APP_TITLE, VERSION, audio, comments, config, hotkeys, protocol, theme, updater, voice_enroll
-from .engine import CommentEngine, Engine, Preview, Recorder
+from .engine import CommentEngine, Engine, MicTester, Preview, Recorder
 
 MODELS = [
     "qwen3.8-livetranslate-flash-realtime",
@@ -161,6 +161,13 @@ class MainWindow(QMainWindow):
         self.recorder.finished.connect(self._on_record_finished)
         self.recorder.failed.connect(self._on_record_failed)
         self.preview = Preview()
+        self.mic_tester = MicTester(self)
+        self.mic_tester.level.connect(self._on_mic_test_level)
+        self.mic_tester.failed.connect(self._on_mic_test_failed)
+        self._mic_test_peak = 0.0
+        self._mic_test_timer = QTimer(self)
+        self._mic_test_timer.setSingleShot(True)
+        self._mic_test_timer.timeout.connect(self._stop_mic_test)
         self._enroller = _Enroller(self)
         self._enroller.done.connect(self._on_voice_created)
         self._enroller.failed.connect(self._on_voice_failed)
@@ -377,6 +384,7 @@ class MainWindow(QMainWindow):
         level_caption.setObjectName("fieldLabel")
         self.level_bar = QProgressBar()
         self.level_bar.setRange(0, 100)
+        self.level_bar.setValue(0)
         self.level_bar.setTextVisible(False)
         level_row.addWidget(level_caption)
         level_row.addWidget(self.level_bar, 1)
@@ -400,6 +408,10 @@ class MainWindow(QMainWindow):
         self.monitor_box.setToolTip("选你的耳机，可以自己听到英文。不要选音箱，否则英文会被麦克风再收进去。")
         self.refresh_btn = QPushButton("刷新设备")
         self.refresh_btn.clicked.connect(lambda: self._refresh_devices(rescan=True))
+        self.mic_test_btn = QPushButton("测试麦克风")
+        self.mic_test_btn.setCheckable(True)
+        self.mic_test_btn.setToolTip("不用开始翻译，看看麦克风有没有收到声音。只看音量，不录音、不上传。")
+        self.mic_test_btn.clicked.connect(self._toggle_mic_test)
         for box in (self.input_box, self.output_box, self.monitor_box):
             box.setMinimumWidth(160)
             box.currentIndexChanged.connect(self._changed)
@@ -409,7 +421,10 @@ class MainWindow(QMainWindow):
         devices.addLayout(field("同时监听（选耳机）", self.monitor_box), 1)
         refresh_col = QVBoxLayout()
         refresh_col.addStretch(1)
-        refresh_col.addWidget(self.refresh_btn)
+        buttons_row = QHBoxLayout()
+        buttons_row.addWidget(self.mic_test_btn)
+        buttons_row.addWidget(self.refresh_btn)
+        refresh_col.addLayout(buttons_row)
         devices.addLayout(refresh_col)
         control_layout.addLayout(devices)
         self.output_hint = muted("")
@@ -638,6 +653,7 @@ class MainWindow(QMainWindow):
         self.create_voice_btn.clicked.connect(self._create_voice)
         self.record_level = QProgressBar()
         self.record_level.setRange(0, 100)
+        self.record_level.setValue(0)
         self.record_level.setTextVisible(False)
         record_row.addWidget(self.record_btn)
         record_row.addWidget(self.preview_btn)
@@ -1241,6 +1257,67 @@ class MainWindow(QMainWindow):
             self.output_hint.setText("提示：现在英文会从上面选的设备直接播放，适合戴耳机测试。正式开播时请把「英文输出到」改成虚拟声卡 CABLE Input。")
             self.output_hint.show()
 
+    # ------------------------------------------------------------------ 测试麦克风
+    MIC_TEST_SECONDS = 30
+
+    def _toggle_mic_test(self) -> None:
+        if self.mic_tester.is_running():
+            self._stop_mic_test()
+            return
+        if self.engine.is_running():
+            self.mic_test_btn.setChecked(False)
+            self._set_state(self._state, "翻译进行中，音量条已经在显示麦克风的声音了。")
+            return
+        if self.recorder.is_recording():
+            self.mic_test_btn.setChecked(False)
+            return
+        self._mic_test_peak = 0.0
+        if not self.mic_tester.start(self.input_box.currentData() or ""):
+            self.mic_test_btn.setChecked(False)
+            return
+        self.mic_test_btn.setChecked(True)
+        self.mic_test_btn.setText("停止测试")
+        self.input_box.setEnabled(False)
+        self._mic_test_timer.start(self.MIC_TEST_SECONDS * 1000)
+        self._set_state("connecting", f"正在测试麦克风：对着它说话，看音量条动不动（{self.MIC_TEST_SECONDS} 秒后自动停）")
+
+    def _stop_mic_test_quietly(self) -> None:
+        """要开始翻译或录音了：停掉测试，不显示测试结论。"""
+        if self.mic_tester.is_running():
+            self._mic_test_timer.stop()
+            self.mic_tester.stop()
+            self.mic_test_btn.setChecked(False)
+            self.mic_test_btn.setText("测试麦克风")
+
+    def _stop_mic_test(self) -> None:
+        if not self.mic_tester.is_running():
+            return
+        self._mic_test_timer.stop()
+        self.mic_tester.stop()
+        self.mic_test_btn.setChecked(False)
+        self.mic_test_btn.setText("测试麦克风")
+        self.input_box.setEnabled(not self.engine.is_running())
+        if self._mic_test_peak >= 0.02:
+            self._set_state("idle", "麦克风测试结束：收音正常。")
+        elif self._mic_test_peak >= 0.004:
+            self._set_state("idle", "麦克风测试结束：收到了声音，但偏小。请离麦克风近一点，或到 Windows 声音设置里调大麦克风音量。")
+        else:
+            self._set_state(
+                "idle",
+                "麦克风测试结束：没有收到声音。请检查是否选对了麦克风、麦克风有没有静音，"
+                "以及 Windows 设置 → 隐私和安全性 → 麦克风 里是否允许桌面应用访问。",
+            )
+
+    def _on_mic_test_level(self, rms: float) -> None:
+        if self.mic_tester.is_running():
+            self._mic_test_peak = max(self._mic_test_peak, rms)
+            self._on_level(rms)
+        elif not self.engine.is_running():
+            self._on_level(0.0)
+
+    def _on_mic_test_failed(self, message: str) -> None:
+        self._set_state("fatal", message)
+
     # ------------------------------------------------------------------ 语音翻译
     def _toggle_run(self) -> None:
         if self.engine.is_running():
@@ -1258,6 +1335,7 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentIndex(2)
             QMessageBox.information(self, APP_TITLE, "你选择了「使用已创建好的音色」，但还没有填音色 ID。")
             return
+        self._stop_mic_test_quietly()  # 麦克风要让给翻译用
         self._started_at = time.monotonic()
         self._applied_session = session_signature(cfg)
         self.engine.set_passthrough(self.passthrough_btn.isChecked())
@@ -1269,7 +1347,7 @@ class MainWindow(QMainWindow):
         self.start_btn.setText("停止翻译" if running else "开始翻译")
         self.start_btn.setProperty("running", running)
         self._repolish(self.start_btn)
-        for widget in (self.input_box, self.output_box, self.monitor_box, self.refresh_btn):
+        for widget in (self.input_box, self.output_box, self.monitor_box, self.refresh_btn, self.mic_test_btn):
             widget.setEnabled(not running)
             widget.setToolTip("翻译进行中不能换设备，停止后再改。" if running else "")
         if not running:
@@ -1334,6 +1412,8 @@ class MainWindow(QMainWindow):
             self._set_record_status("请先停止翻译，再录音。", "warning")
             return
         self.preview.stop()
+        self._stop_mic_test_quietly()
+        self.input_box.setEnabled(True)
         self._recording = None
         self.preview_btn.setEnabled(False)
         self.create_voice_btn.setEnabled(False)
@@ -1603,6 +1683,7 @@ class MainWindow(QMainWindow):
         self._autosave()
         self.hotkey.close()
         self.preview.stop()
+        self.mic_tester.stop()
         if self.recorder.is_recording():
             self.recorder.stop()
         if self.engine.is_running():
