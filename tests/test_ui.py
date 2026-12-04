@@ -14,6 +14,7 @@ class StubEngine:
     def __init__(self):
         self.running = False
         self.gain = None
+        self.mic_boost = None
         self.passthrough = None
         self.started_with = None
         self.reconfigured_with = None
@@ -33,6 +34,9 @@ class StubEngine:
 
     def set_gain(self, gain):
         self.gain = gain
+
+    def set_mic_boost(self, boost):
+        self.mic_boost = boost
 
     def set_passthrough(self, on):
         self.passthrough = on

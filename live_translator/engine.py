@@ -6,12 +6,57 @@ import asyncio
 import datetime as dt
 import json
 import threading
+import time
 
 import numpy as np
 from PySide6.QtCore import QObject, Signal
 
 from . import audio, comments, config, protocol
 from .client import TranslatorClient
+
+
+class LatencyMeter:
+    """估算"开口说话 → 听到英文"隔了多久。
+
+    只用本机能看到的两件事：麦克风从安静变成有声音的时刻，和之后第一段英文语音到达的时刻。
+    所以是近似值：环境噪音、连续不停地说，都会让个别读数不准。
+    """
+
+    LOUD = 0.012  # 麦克风音量（RMS）超过这个算"在说话"
+    QUIET_GAP = 0.7  # 安静这么久之后再出声，才算新的一句
+    AUDIO_GAP = 1.0  # 英文停了这么久之后再来，才算新的一段
+    STALE = 20.0  # 开口这么久还没等到英文，这次就不算了
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self._last_loud = -1e9
+        self._last_audio = -1e9
+        self._onset: float | None = None
+        self.samples: list[float] = []
+
+    def mic(self, rms: float, now: float) -> None:
+        if rms < self.LOUD:
+            return
+        if now - self._last_loud > self.QUIET_GAP and (self._onset is None or now - self._onset > self.STALE):
+            self._onset = now
+        self._last_loud = now
+
+    def audio(self, now: float) -> float | None:
+        """收到一段英文语音。是新一段的开头、并且对得上一次开口时，返回延时秒数。"""
+        fresh = now - self._last_audio > self.AUDIO_GAP
+        self._last_audio = now
+        if not fresh or self._onset is None:
+            return None
+        delay, self._onset = now - self._onset, None
+        if not 0.2 <= delay <= self.STALE:
+            return None
+        self.samples = (self.samples + [delay])[-20:]
+        return delay
+
+    def average(self) -> float:
+        return sum(self.samples) / len(self.samples) if self.samples else 0.0
 
 
 class Engine(QObject):
@@ -25,6 +70,8 @@ class Engine(QObject):
     usage = Signal(float, float)
     # (软件要求的音色, 服务器确认采用的音色)
     voice_confirmed = Signal(str, str)
+    # (最近一句的延时秒数, 最近 20 句的平均)
+    latency = Signal(float, float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -34,6 +81,8 @@ class Engine(QObject):
         self._partials: dict[tuple[str, str], str] = {}
         self._players: list = []
         self._gain = 1.0
+        self._mic_boost = 1.0
+        self._latency = LatencyMeter()
         self._received_samples = 0
         self._requested_voice = ""
         self._log = None
@@ -61,6 +110,10 @@ class Engine(QObject):
     def set_gain(self, gain: float) -> None:
         """英文音量，拖动滑块时立即生效。"""
         self._gain = max(0.0, float(gain))
+
+    def set_mic_boost(self, boost: float) -> None:
+        """麦克风放大倍数，拖动滑块时立即生效。"""
+        self._mic_boost = min(8.0, max(0.1, float(boost)))
 
     def reconfigure(self, cfg: dict) -> bool:
         """翻译进行中修改了术语表 / 音色 / 账号设置：用新设置重连（约一两秒）。"""
@@ -109,6 +162,8 @@ class Engine(QObject):
 
             to_model = audio.Resampler(mic["rate"], protocol.INPUT_RATE)
             self.set_gain(cfg.get("output_gain", 1.0) or 1.0)
+            self.set_mic_boost(cfg.get("mic_boost", 1.0) or 1.0)
+            self._latency.reset()
             client = TranslatorClient(cfg, self._on_event_factory(), self._on_status)
             self._client = client
             self._open_log()
@@ -118,8 +173,14 @@ class Engine(QObject):
 
             def on_audio(mono: np.ndarray) -> None:
                 meter["n"] += 1
+                boost = self._mic_boost
+                if boost != 1.0:
+                    mono = np.clip(mono * boost, -1.0, 1.0)
+                rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
+                if not self._passthrough:
+                    self._latency.mic(rms, time.monotonic())
                 if meter["n"] % 3 == 0:
-                    self.level.emit(float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0)
+                    self.level.emit(rms)
                 if meter["n"] % 50 == 0:
                     self.usage.emit(client.sent_bytes / 32000.0, self._received_samples / float(protocol.OUTPUT_RATE))
                 if self._passthrough:
@@ -157,6 +218,10 @@ class Engine(QObject):
                     return
                 pcm = np.frombuffer(args[0][: len(args[0]) // 2 * 2], dtype="<i2").astype(np.float32) / 32768.0
                 self._received_samples += pcm.size
+                delay = self._latency.audio(time.monotonic())
+                if delay is not None:
+                    self.latency.emit(delay, self._latency.average())
+                    self._write_log("延时", f"开口到出英文约 {delay:.1f} 秒")
                 gain = self._gain
                 if gain != 1.0:
                     pcm = np.clip(pcm * gain, -1.0, 1.0)

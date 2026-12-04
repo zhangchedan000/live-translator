@@ -503,3 +503,53 @@ def test_recording_and_voice_survive_a_restart(window, tmp_path, monkeypatch):  
         assert rate == 48000 and abs(mono.size / rate - 12.0) < 0.01
     finally:
         again.close()
+
+
+# ---------------------------------------------------------------- 延时显示、收音放大、灵敏度
+def test_latency_meter_measures_speech_to_english():
+    from live_translator.engine import LatencyMeter
+
+    m = LatencyMeter()
+    assert m.audio(0.5) is None  # 还没开口，英文不算
+    m.mic(0.001, 9.0)  # 安静
+    for i in range(30):  # 10.0 秒开口，连说 3 秒
+        m.mic(0.1, 10.0 + i * 0.1)
+    assert abs(m.audio(12.1) - 2.1) < 1e-6
+    assert m.audio(12.2) is None and m.audio(12.3) is None  # 同一段英文的后续数据不重复计
+    for i in range(10):  # 停顿后第二句，20.0 秒开口
+        m.mic(0.1, 20.0 + i * 0.1)
+    assert abs(m.audio(22.5) - 2.5) < 1e-6
+    assert abs(m.average() - 2.3) < 1e-6
+    m.mic(0.1, 30.0)  # 开口后一直没等到英文
+    m.mic(0.1, 60.0)  # 过期了，从这次重新算
+    assert abs(m.audio(61.5) - 1.5) < 1e-6
+    m.reset()
+    assert m.average() == 0.0
+
+
+def test_sensitivity_goes_into_the_session():
+    base = {"model": "qwen3.8-livetranslate-flash-realtime", "voice_mode": "preset"}
+    assert "input" not in protocol.build_session_update(base)["session"]["audio"]
+    high = protocol.build_session_update({**base, "mic_sensitivity": "high"})["session"]["audio"]
+    assert high["input"]["turn_detection"] == {"type": "speaker_detection", "threshold": 0.3}
+    assert high["output"]["voice"] == "Tina"
+    low = protocol.build_session_update({**base, "mic_sensitivity": "low"})["session"]["audio"]
+    assert low["input"]["turn_detection"]["threshold"] == 0.7
+
+
+def test_pickup_controls_really_take_effect(window):  # noqa: F811
+    w = window
+    w.boost_slider.setValue(250)
+    assert w.engine.mic_boost == 2.5 and w.boost_label.text() == "250%"
+    from live_translator.engine import Engine
+
+    real = Engine()
+    real.set_mic_boost(2.5)
+    assert real._mic_boost == 2.5
+    w.sensitivity_box.setCurrentIndex(w.sensitivity_box.findData("high"))
+    w._autosave()
+    stored = config.load()
+    assert stored["mic_boost"] == 2.5 and stored["mic_sensitivity"] == "high"
+    assert protocol.build_session_update(stored)["session"]["audio"]["input"]["turn_detection"]["threshold"] == 0.3
+    w._on_latency(2.14, 2.3)
+    assert "2.1 秒" in w.latency_label.text() and "2.3 秒" in w.latency_label.text()

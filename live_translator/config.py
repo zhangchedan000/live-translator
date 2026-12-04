@@ -28,6 +28,8 @@ DEFAULTS: dict = {
     "output_device": "",
     "monitor_device": "",
     "output_gain": 1.0,
+    "mic_boost": 1.0,  # 麦克风声音放大倍数（发给翻译前先放大）
+    "mic_sensitivity": "standard",  # 服务器判断"有人在说话"的灵敏度：high / standard / low
     # 弹幕翻译
     "tiktok_username": "",
     "text_model": "qwen3.5-flash",

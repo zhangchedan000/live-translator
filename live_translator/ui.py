@@ -65,7 +65,7 @@ NO_MONITOR = "不监听"
 # 这些设置变了，正在进行的语音翻译必须重连才能用上
 VOICE_SESSION_KEYS = (
     "api_key", "workspace_id", "region", "model", "endpoint_override",
-    "target_language", "glossary", "voice_mode", "voice_preset", "voice_id",
+    "target_language", "glossary", "voice_mode", "voice_preset", "voice_id", "mic_sensitivity",
 )
 
 
@@ -165,6 +165,7 @@ class MainWindow(QMainWindow):
         self.engine.level.connect(self._on_level)
         self.engine.notice.connect(self._on_notice)
         self.engine.usage.connect(self._on_usage)
+        self.engine.latency.connect(self._on_latency)
         self.engine.voice_confirmed.connect(self._on_voice_confirmed)
         self.recorder = Recorder(voice_enroll.MAX_SECONDS, self)
         self.recorder.progress.connect(self._on_record_progress)
@@ -403,6 +404,11 @@ class MainWindow(QMainWindow):
         self.voice_label = muted("")
         status_box.addLayout(status_row)
         status_box.addLayout(level_row)
+        self.latency_label = muted("")
+        self.latency_label.setToolTip(
+            "从你开口，到英文声音出来隔了多久。按麦克风音量和英文到达的时间估算，环境吵或连着不停说时个别读数会不准。"
+        )
+        status_box.addWidget(self.latency_label)
         status_box.addWidget(self.usage_label)
         status_box.addWidget(self.voice_label)
 
@@ -440,6 +446,32 @@ class MainWindow(QMainWindow):
         refresh_col.addLayout(buttons_row)
         devices.addLayout(refresh_col)
         control_layout.addLayout(devices)
+
+        # 收音：放大倍数（本机立即生效）+ 说话检测灵敏度（服务器端）
+        pickup = QHBoxLayout()
+        pickup.setSpacing(12)
+        self.boost_slider = QSlider(Qt.Horizontal)
+        self.boost_slider.setRange(50, 400)
+        self.boost_slider.setValue(int(round(float(self.cfg["mic_boost"]) * 100)))
+        self.boost_slider.setToolTip("说了话却没翻译、或者音量条只有一小截时，往右拖。拖动后立即生效，看上面的「麦克风音量」条。")
+        self.boost_label = QLabel(f"{self.boost_slider.value()}%")
+        self.boost_label.setMinimumWidth(48)
+        self.boost_slider.valueChanged.connect(self._on_boost)
+        boost_row = QHBoxLayout()
+        boost_row.addWidget(self.boost_slider, 1)
+        boost_row.addWidget(self.boost_label)
+        boost_holder = QWidget()
+        boost_holder.setLayout(boost_row)
+        boost_row.setContentsMargins(0, 0, 0, 0)
+        self.sensitivity_box = QComboBox()
+        for key, label in (("high", "高（小声也翻译）"), ("standard", "标准"), ("low", "低（环境吵时用）")):
+            self.sensitivity_box.addItem(label, key)
+        self.sensitivity_box.setCurrentIndex(max(0, self.sensitivity_box.findData(self.cfg["mic_sensitivity"])))
+        self.sensitivity_box.setToolTip("服务器判断「有人在说话」的门槛。改了之后点上方的「立即应用」或重新开始翻译才生效。")
+        self.sensitivity_box.currentIndexChanged.connect(self._changed)
+        pickup.addLayout(field("麦克风声音放大", boost_holder), 2)
+        pickup.addLayout(field("说话检测灵敏度", self.sensitivity_box), 1)
+        control_layout.addLayout(pickup)
         self.output_hint = muted("")
         self.output_hint.setStyleSheet(f"color:{theme.WARNING};")
         control_layout.addWidget(self.output_hint)
@@ -1241,6 +1273,8 @@ class MainWindow(QMainWindow):
         else:
             cfg["voice_mode"] = "clone_once"
         cfg["output_gain"] = self.gain_slider.value() / 100.0
+        cfg["mic_boost"] = self.boost_slider.value() / 100.0
+        cfg["mic_sensitivity"] = self.sensitivity_box.currentData() or "standard"
         cfg["tiktok_username"] = self.username_edit.text().strip().lstrip("@")
         cfg["text_model"] = self.text_model_edit.text().strip() or "qwen3.5-flash"
         cfg["euler_api_key"] = self.euler_edit.text().strip()
@@ -1310,6 +1344,14 @@ class MainWindow(QMainWindow):
             self._restart_comments = True
             self.comment_engine.stop()
         self._update_banner()
+
+    def _on_boost(self, value: int) -> None:
+        self.boost_label.setText(f"{value}%")
+        self.engine.set_mic_boost(value / 100.0)  # 立即生效
+        self._changed()
+
+    def _on_latency(self, last: float, average: float) -> None:
+        self.latency_label.setText(f"延时：最近一句约 {last:.1f} 秒 · 平均 {average:.1f} 秒（从开口到出英文）")
 
     def _on_gain(self, value: int) -> None:
         self.gain_label.setText(f"{value}%")
@@ -1419,6 +1461,7 @@ class MainWindow(QMainWindow):
 
     def _on_mic_test_level(self, rms: float) -> None:
         if self.mic_tester.is_running():
+            rms = min(1.0, rms * self.boost_slider.value() / 100.0)  # 和翻译时一样算上放大倍数
             self._mic_test_peak = max(self._mic_test_peak, rms)
             self._on_level(rms)
         elif not self.engine.is_running():
@@ -1446,6 +1489,7 @@ class MainWindow(QMainWindow):
             return
         self._stop_mic_test_quietly()  # 麦克风要让给翻译用
         self._started_at = time.monotonic()
+        self.latency_label.setText("")
         self._applied_session = session_signature(cfg)
         self.engine.set_passthrough(self.passthrough_btn.isChecked())
         self.engine.start(cfg)

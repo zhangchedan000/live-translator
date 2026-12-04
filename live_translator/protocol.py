@@ -78,6 +78,10 @@ def build_headers(cfg: dict) -> dict:
     return {"Authorization": f"Bearer {key}"}
 
 
+# 说话检测的门槛。服务器默认 0.5；"standard" 不发送，保持默认。
+SENSITIVITY = {"high": 0.3, "standard": None, "low": 0.7}
+
+
 def build_session_update(cfg: dict) -> dict:
     model = cfg.get("model", "")
     session: dict = {}
@@ -113,6 +117,10 @@ def build_session_update(cfg: dict) -> dict:
         # 实测（2026-12）：qwen3.8 只认 session.audio.output.voice。只写在 session.voice 时服务器会把它原样
         # 回显，但实际播出的仍是默认音色 Tina，预设音色和克隆音色都是如此。所以两个位置都写上。
         session["audio"] = {"output": {"voice": session["voice"]}}
+        threshold = SENSITIVITY.get(cfg.get("mic_sensitivity") or "standard")
+        if threshold is not None:
+            # 只改门槛，其余（类型、停顿时长）沿用服务器默认。数值越小越容易被当成"在说话"。
+            session["audio"]["input"] = {"turn_detection": {"type": "speaker_detection", "threshold": threshold}}
 
     return {"type": "session.update", "session": session}
 
