@@ -29,6 +29,8 @@ def selftest(report_path: str) -> int:
         lines.append(f"sounddevice_loaded={audio.sd is not None} {audio.SD_ERROR}")
         lines.append(f"inputs={len(inputs)} outputs={len(outputs)}")
         lines.append(f"tabs={window.tabs.count()}")
+        if app.windowIcon().isNull():
+            raise RuntimeError("软件图标没有打包进来")
         lines.append("url=" + protocol.build_url({"workspace_id": "ws", "region": "singapore", "model": "m"}))
         # 弹幕组件：确认打包后也能加载
         import httpx

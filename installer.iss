@@ -21,6 +21,7 @@ OutputBaseFilename=LiveTranslator-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=assets\icon.ico
 UninstallDisplayName=直播同传
 UninstallDisplayIcon={app}\LiveTranslator.exe
 CloseApplications=yes

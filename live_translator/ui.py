@@ -18,7 +18,7 @@ import os
 import threading
 import time
 
-from PySide6.QtCore import QByteArray, QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QByteArray, QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -73,6 +73,16 @@ def session_signature(cfg: dict) -> tuple:
     return tuple(
         tuple(map(tuple, cfg[key])) if key == "glossary" else cfg[key] for key in VOICE_SESSION_KEYS
     )
+
+
+class WheelGuard(QObject):
+    """挡掉滚轮对下拉框和滑块的改动（滚轮继续交给页面去滚动）。要改值就点开选、或者拖动。"""
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Wheel:
+            event.ignore()
+            return True
+        return False
 
 
 def make_card(title: str = "") -> tuple[QFrame, QVBoxLayout]:
@@ -236,6 +246,11 @@ class MainWindow(QMainWindow):
         self._rebuild_phrases()
         outer.addWidget(self.tabs, 1)
         self.setCentralWidget(root)
+        # 鼠标滚轮经过下拉框、滑块时不改它们的值，免得滚动页面时把设置碰掉
+        self._wheel_guard = WheelGuard(self)
+        for control in self.findChildren(QComboBox) + self.findChildren(QSlider):
+            control.setFocusPolicy(Qt.StrongFocus)
+            control.installEventFilter(self._wheel_guard)
         self.tabs.currentChanged.connect(lambda index: QTimer.singleShot(0, self._apply_saved_splits))
 
         self._save_timer = QTimer(self)
@@ -1632,6 +1647,10 @@ class MainWindow(QMainWindow):
             for dev in devices:
                 box.addItem(dev["name"], dev["name"])
             index = box.findData(name or "")
+            if index < 0 and name:
+                # 上次选的设备这会儿没接上（比如耳机还没插）：把它留在列表里，不能悄悄改回默认再存掉
+                box.addItem(f"{name}（现在没接上）", name)
+                index = box.count() - 1
             box.setCurrentIndex(index if index >= 0 else 0)
             box.blockSignals(False)
 

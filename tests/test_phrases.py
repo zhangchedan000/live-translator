@@ -163,3 +163,44 @@ def test_phrases_move_with_the_data_folder(tmp_path, monkeypatch):
     assert (config.phrases_dir() / "p1.wav").read_bytes() == b"RIFF" and not old.exists()
     assert config.load()["phrases"] == [{"id": "p1", "zh": "欢迎", "en": "Welcome"}]
     assert config.clean_phrases([{"id": "../x"}, {"id": "p1"}, {"id": "p1"}, "junk"]) == [{"id": "p1", "zh": "", "en": ""}]
+
+
+def test_unplugged_device_choice_is_not_thrown_away(window, monkeypatch):  # noqa: F811
+    """用户反馈：设置过的东西关掉再开变回默认。耳机没插时，不能把选过的设备悄悄换成默认再存掉。"""
+    w = window
+    mic = {"index": 0, "name": "Mic", "rate": 48000, "channels": 1}
+    phones = {"index": 2, "name": "My Headset", "rate": 48000, "channels": 2}
+    monkeypatch.setattr(audio, "list_devices", lambda rescan=False: ([mic], [phones]))
+    w._refresh_devices(rescan=True)
+    w.monitor_box.setCurrentIndex(w.monitor_box.findData("My Headset"))
+    w._autosave()
+    monkeypatch.setattr(audio, "list_devices", lambda rescan=False: ([mic], []))  # 耳机拔了
+    w._refresh_devices(rescan=True)
+    assert w.monitor_box.currentData() == "My Headset" and "没接上" in w.monitor_box.currentText()
+    w._autosave()
+    assert config.load()["monitor_device"] == "My Headset"
+    monkeypatch.setattr(audio, "list_devices", lambda rescan=False: ([mic], [phones]))  # 又插上
+    w._refresh_devices(rescan=True)
+    assert w.monitor_box.currentText() == "My Headset"
+
+
+def test_mouse_wheel_does_not_change_settings(window):  # noqa: F811
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+
+    w = window
+    w.sensitivity_box.setCurrentIndex(w.sensitivity_box.findData("high"))
+    before = w.boost_slider.value()
+    for control in (w.sensitivity_box, w.boost_slider):
+        event = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(0, -120), QPoint(0, -120),
+                            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+        QApplication.sendEvent(control, event)
+    assert w.sensitivity_box.currentData() == "high" and w.boost_slider.value() == before
+
+
+def test_app_icon_is_set():
+    from live_translator import theme
+
+    app = QApplication.instance() or QApplication([])
+    theme.apply(app)
+    assert theme.icon_path().exists() and not app.windowIcon().isNull()

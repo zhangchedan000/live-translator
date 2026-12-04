@@ -207,7 +207,20 @@ QMessageBox QLabel {{ color: {TEXT}; font-size: 10pt; }}
 """
 
 
+def icon_path():
+    """软件图标。打包后在程序目录里，开发时在仓库的 assets 里。"""
+    import sys
+    from pathlib import Path
+
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    return base / "assets" / "icon.png"
+
+
 def apply(app) -> None:
+    from PySide6.QtGui import QIcon
+
+    if icon_path().exists():
+        app.setWindowIcon(QIcon(str(icon_path())))
     app.setStyle("Fusion")
     app.setFont(base_font())
     app.setStyleSheet(stylesheet())
