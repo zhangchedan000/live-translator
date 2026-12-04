@@ -29,7 +29,7 @@ jobs:
 
       - name: 写入版本号
         shell: bash
-        run: echo "VERSION = \"v0.16.${{ github.run_number }}\"" > live_translator/_build.py
+        run: echo "VERSION = \"v0.17.${{ github.run_number }}\"" > live_translator/_build.py
 
       - name: 打包
         run: >
@@ -61,7 +61,7 @@ jobs:
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
-          & $iscc "/DAppVersion=0.16.${{ github.run_number }}" installer.iss
+          & $iscc "/DAppVersion=0.17.${{ github.run_number }}" installer.iss
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Get-Item LiveTranslator-Setup.exe | Select-Object Name, Length
 
@@ -98,7 +98,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.16.${{ github.run_number }}" LiveTranslator-Setup.exe LiveTranslator-win64.zip \
+          gh release create "v0.17.${{ github.run_number }}" LiveTranslator-Setup.exe LiveTranslator-win64.zip \
             --target "${{ github.sha }}" \
-            --title "直播同传 v0.16.${{ github.run_number }}" \
+            --title "直播同传 v0.17.${{ github.run_number }}" \
             --notes "下载 LiveTranslator-Setup.exe 安装（推荐，之后可以在软件里直接更新）。也可以下载 LiveTranslator-win64.zip，解压后双击 LiveTranslator.exe 免安装运行。使用方法见仓库首页的说明。"

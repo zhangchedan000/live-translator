@@ -204,3 +204,25 @@ def test_app_icon_is_set():
     app = QApplication.instance() or QApplication([])
     theme.apply(app)
     assert theme.icon_path().exists() and not app.windowIcon().isNull()
+
+
+def test_preset_voice_list_really_changes_the_voice(window):  # noqa: F811
+    from live_translator import protocol
+
+    w = window
+    values = [v for v, _, _ in protocol.PRESET_VOICES]
+    assert len(values) == len(set(values)) == 47 and values[0] == "Tina"
+    assert w.voice_preset_box.currentData() == "Tina"
+    index = w.voice_preset_box.findData("Ethan")
+    w.voice_preset_box.setCurrentIndex(index)
+    w.voice_preset_box.activated.emit(index)  # 用户从列表里选了 Ethan
+    assert w.voice_preset.isChecked() and w.voice_preset_edit.text() == "Ethan"
+    w._autosave()
+    stored = config.load()
+    assert stored["voice_mode"] == "preset" and stored["voice_preset"] == "Ethan"
+    session = protocol.build_session_update(stored)["session"]
+    assert session["voice"] == "Ethan" and session["audio"]["output"]["voice"] == "Ethan"
+    w.voice_preset_edit.setText("SomeNewVoice")  # 列表里没有的名称也能手动填
+    assert w.voice_preset_box.currentData() == ""
+    w.voice_preset_edit.setText("Liora Mira")
+    assert w.voice_preset_box.currentData() == "Liora Mira"

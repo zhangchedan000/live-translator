@@ -936,6 +936,15 @@ class MainWindow(QMainWindow):
         self.voice_id_edit.setPlaceholderText("粘贴音色 ID")
         self.voice_preset_edit = QLineEdit(self.cfg["voice_preset"])
         self.voice_preset_edit.setPlaceholderText("Tina")
+        self.voice_preset_edit.setToolTip("一般不用手动填，从左边的列表里选就行。阿里云出了新音色、列表里还没有时，可以把名称填在这里。")
+        self.voice_preset_box = QComboBox()
+        self.voice_preset_box.setMinimumWidth(320)
+        for value, name, about in protocol.PRESET_VOICES:
+            self.voice_preset_box.addItem(f"{value} · {name} · {about}", value)
+        self.voice_preset_box.addItem("其他（在右边手动填写名称）", "")
+        self._sync_preset_box()
+        self.voice_preset_box.activated.connect(self._pick_preset_voice)
+        self.voice_preset_edit.textChanged.connect(self._sync_preset_box)
         # 在某个选项的输入框里打字，就自动选中那个选项
         self.voice_id_edit.textEdited.connect(lambda: self.voice_saved.setChecked(True))
         self.voice_preset_edit.textEdited.connect(lambda: self.voice_preset.setChecked(True))
@@ -982,10 +991,15 @@ class MainWindow(QMainWindow):
             "用一段干净的录音创建固定音色。每场直播的声音完全一致，不受现场噪音影响。创建一次约 0.01 元。",
             saved_extra,
         ))
+        preset_extra = QWidget()
+        preset_row = QHBoxLayout(preset_extra)
+        preset_row.setContentsMargins(0, 0, 0, 0)
+        preset_row.addWidget(self.voice_preset_box, 3)
+        preset_row.addWidget(self.voice_preset_edit, 1)
         root.addWidget(option(
             self.voice_preset,
-            "不用自己的声音时选这个。默认是 Tina，其他名称见阿里云的音色列表。",
-            self.voice_preset_edit,
+            "不用自己的声音时选这个，从列表里挑一个。想先听听每个音色的效果，可以到阿里云百炼文档的「音色列表」页试听。",
+            preset_extra,
         ))
         for radio, mode in ((self.voice_clone, "clone_once"), (self.voice_saved, "voice_id"), (self.voice_preset, "preset")):
             radio.setChecked(self.cfg["voice_mode"] == mode)
@@ -1013,6 +1027,20 @@ class MainWindow(QMainWindow):
         self._load_saved_recording()
         self._show_voice_state()
         return page
+
+    def _sync_preset_box(self, *args) -> None:
+        index = self.voice_preset_box.findData(self.voice_preset_edit.text().strip() or "Tina")
+        self.voice_preset_box.setCurrentIndex(index if index >= 0 else self.voice_preset_box.count() - 1)
+
+    def _pick_preset_voice(self, index: int) -> None:
+        """从列表里选了一个预设音色：填进名称框，并切到「使用预设音色」。"""
+        value = self.voice_preset_box.itemData(index)
+        self.voice_preset.setChecked(True)
+        if value:
+            self.voice_preset_edit.setText(value)
+        else:
+            self.voice_preset_edit.setFocus()
+        self._changed()
 
     def _load_saved_recording(self) -> None:
         """上次录的声音存在数据文件夹里，读回来，这样重启或更新之后还能试听。"""
