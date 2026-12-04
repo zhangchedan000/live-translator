@@ -51,7 +51,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_TITLE, VERSION, audio, comments, config, hotkeys, protocol, theme, updater, voice_enroll
+from . import APP_TITLE, VERSION, audio, comments, config, hotkeys, protocol, theme, updater, voice_enroll, voice_providers
 from .engine import CommentEngine, Engine, MicTester, PhraseMaker, Preview, Recorder
 
 MODELS = [
@@ -66,6 +66,8 @@ NO_MONITOR = "不监听"
 VOICE_SESSION_KEYS = (
     "api_key", "workspace_id", "region", "model", "endpoint_override",
     "target_language", "glossary", "voice_mode", "voice_preset", "voice_id", "mic_sensitivity",
+    "voice_provider", "azure_key", "azure_endpoint", "azure_voice", "azure_llm",
+    "openai_key", "openai_url", "openai_model",
 )
 
 
@@ -270,8 +272,9 @@ class MainWindow(QMainWindow):
         self._refresh_devices(rescan=False)
         self._set_state("idle", "未开始")
         self._set_pill(self.comment_pill, "弹幕", "idle", "未连接")
+        self._on_voice_provider()
         self._loading = False
-        if not self.cfg["api_key"] or not self.cfg["workspace_id"]:
+        if voice_providers.problem(self.cfg):
             self.tabs.setCurrentWidget(self._settings_page)
         # 启动后悄悄查一次更新（开发版没有版本号，不查）
         if self.cfg["auto_check_update"] and updater.parse_version(VERSION):
@@ -771,8 +774,9 @@ class MainWindow(QMainWindow):
             return
         self._autosave()
         cfg = self.cfg
-        if not cfg["api_key"] or (not cfg["workspace_id"] and not cfg["endpoint_override"]):
-            self._set_phrase_status("请先在「设置」里填写 API Key 和 Workspace ID。", "fatal")
+        missing = voice_providers.problem(cfg)
+        if missing:
+            self._set_phrase_status(missing, "fatal")
             return
         if self.mic_tester.is_running():
             self._toggle_mic_test()
@@ -913,11 +917,36 @@ class MainWindow(QMainWindow):
         self.glossary_count.setText(f"共 {len(self._read_glossary())} 条有效术语（两边都填了才算）")
 
     # ------------------------------------------------------------------ 音色
+    def _on_voice_provider(self, *args) -> None:
+        """换了语音翻译服务：只显示这一家要填的东西，并说明各页哪些设置对它有效。"""
+        provider = self.voice_provider_box.currentData() or "aliyun"
+        self.cfg["voice_provider"] = provider
+        self.azure_group.setVisible(provider == "azure")
+        self.openai_group.setVisible(provider == "openai")
+        self.voice_provider_hint.setText({
+            "aliyun": "已在你的账号上实测可用。账号在下面的「阿里云百炼账号」里填；音色在「音色」页选。",
+            "azure": "按微软官方文档接入，还没有在真实账号上验证过，第一次用请先不开播试一下。个人音色要先向微软申请开通；"
+                     "「音色」页的三个选项、术语表、说话检测灵敏度只对阿里云有效。",
+            "openai": "按 OpenAI 官方文档接入，还没有在真实账号上验证过，第一次用请先不开播试一下。它不能用你自己的音色；"
+                      "「音色」页的选项、术语表、说话检测灵敏度只对阿里云有效。",
+        }[provider])
+        self.voice_provider_note.setVisible(provider != "aliyun")
+        self.voice_provider_note.setText(
+            f"现在语音翻译用的是「{voice_providers.NAMES[provider]}」，下面这三个选项只对阿里云有效。"
+            "这家服务的音色请到「设置 → 语音翻译服务」里改。下方的英文音量仍然有效。"
+        )
+        self._update_usage()
+        self._changed()
+
     def _build_voice_tab(self) -> QWidget:
         page = QWidget()
         root = QVBoxLayout(page)
         root.setContentsMargins(0, 8, 0, 0)
         root.setSpacing(10)
+        self.voice_provider_note = muted("")
+        self.voice_provider_note.setStyleSheet(f"color:{theme.WARNING};")
+        self.voice_provider_note.hide()
+        root.addWidget(self.voice_provider_note)
         self.voice_group = QButtonGroup(self)
 
         def option(radio: QRadioButton, tip: str, extra: QWidget | None = None) -> QFrame:
@@ -1079,7 +1108,60 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 8, 0, 0)
         root.setSpacing(10)
 
-        frame, layout = make_card("阿里云百炼账号　·　语音翻译用；弹幕翻译选“阿里云千问”时也用它")
+        frame, layout = make_card("语音翻译服务　·　用哪一家把你的中文翻成英文语音")
+        self.voice_provider_box = QComboBox()
+        for key, label in voice_providers.PROVIDERS:
+            self.voice_provider_box.addItem(label, key)
+        self.voice_provider_box.setCurrentIndex(max(0, self.voice_provider_box.findData(self.cfg["voice_provider"])))
+        layout.addLayout(field("当前使用", self.voice_provider_box))
+        self.voice_provider_hint = muted("")
+        layout.addWidget(self.voice_provider_hint)
+
+        self.azure_group = QWidget()
+        azure_grid = QGridLayout(self.azure_group)
+        azure_grid.setContentsMargins(0, 0, 0, 0)
+        azure_grid.setHorizontalSpacing(12)
+        azure_grid.setVerticalSpacing(10)
+        self.azure_key_edit = QLineEdit(self.cfg["azure_key"])
+        self.azure_key_edit.setEchoMode(QLineEdit.Password)
+        self.azure_key_edit.setPlaceholderText("Azure 语音（Speech / AI Foundry）资源的密钥")
+        self.azure_endpoint_edit = QLineEdit(self.cfg["azure_endpoint"])
+        self.azure_endpoint_edit.setPlaceholderText("例如 https://你的资源名.cognitiveservices.azure.com/")
+        self.azure_voice_edit = QLineEdit(self.cfg["azure_voice"])
+        self.azure_voice_edit.setPlaceholderText("personal-voice")
+        self.azure_voice_edit.setToolTip("personal-voice = 用你自己的声音说英文（需要先向微软申请开通个人音色）。没开通时可以填预置音色名，例如 en-US-AvaMultilingualNeural。")
+        self.azure_llm_box = QCheckBox("使用带大模型的翻译（可选，不是所有区域都有）")
+        self.azure_llm_box.setChecked(self.cfg["azure_llm"])
+        azure_grid.addLayout(field("密钥 Key", self.azure_key_edit), 0, 0)
+        azure_grid.addLayout(field("终结点 Endpoint（在 Azure 门户「密钥和终结点」里）", self.azure_endpoint_edit), 0, 1)
+        azure_grid.addLayout(field("音色", self.azure_voice_edit), 1, 0)
+        azure_grid.addWidget(self.azure_llm_box, 1, 1, Qt.AlignBottom)
+        layout.addWidget(self.azure_group)
+
+        self.openai_group = QWidget()
+        openai_grid = QGridLayout(self.openai_group)
+        openai_grid.setContentsMargins(0, 0, 0, 0)
+        openai_grid.setHorizontalSpacing(12)
+        openai_grid.setVerticalSpacing(10)
+        self.openai_key_edit = QLineEdit(self.cfg["openai_key"])
+        self.openai_key_edit.setEchoMode(QLineEdit.Password)
+        self.openai_key_edit.setPlaceholderText("sk-…")
+        self.openai_model_edit = QLineEdit(self.cfg["openai_model"])
+        self.openai_model_edit.setPlaceholderText(voice_providers.OpenAIProtocol.DEFAULT_MODEL)
+        self.openai_url_edit = QLineEdit(self.cfg["openai_url"])
+        self.openai_url_edit.setPlaceholderText(voice_providers.OpenAIProtocol.DEFAULT_URL + "（一般留空）")
+        openai_grid.addLayout(field("API Key", self.openai_key_edit), 0, 0)
+        openai_grid.addLayout(field("模型（一般留空）", self.openai_model_edit), 0, 1)
+        openai_grid.addLayout(field("接口地址（用中转服务时才填）", self.openai_url_edit), 1, 0, 1, 2)
+        layout.addWidget(self.openai_group)
+        for edit_box in (self.azure_key_edit, self.azure_endpoint_edit, self.azure_voice_edit,
+                         self.openai_key_edit, self.openai_model_edit, self.openai_url_edit):
+            edit_box.textChanged.connect(self._changed)
+        self.azure_llm_box.toggled.connect(self._changed)
+        self.voice_provider_box.currentIndexChanged.connect(self._on_voice_provider)
+        root.addWidget(frame)
+
+        frame, layout = make_card("阿里云百炼账号　·　语音翻译选阿里云时用；弹幕翻译选“阿里云千问”时也用它")
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(10)
@@ -1575,6 +1657,14 @@ class MainWindow(QMainWindow):
         cfg["output_gain"] = self.gain_slider.value() / 100.0
         cfg["mic_boost"] = self.boost_slider.value() / 100.0
         cfg["alert_sound"] = self.alert_sound_box.isChecked()
+        cfg["voice_provider"] = self.voice_provider_box.currentData() or "aliyun"
+        cfg["azure_key"] = self.azure_key_edit.text().strip()
+        cfg["azure_endpoint"] = self.azure_endpoint_edit.text().strip()
+        cfg["azure_voice"] = self.azure_voice_edit.text().strip() or "personal-voice"
+        cfg["azure_llm"] = self.azure_llm_box.isChecked()
+        cfg["openai_key"] = self.openai_key_edit.text().strip()
+        cfg["openai_url"] = self.openai_url_edit.text().strip()
+        cfg["openai_model"] = self.openai_model_edit.text().strip()
         cfg["mic_sensitivity"] = self.sensitivity_box.currentData() or "standard"
         cfg["tiktok_username"] = self.username_edit.text().strip().lstrip("@")
         cfg["text_model"] = self.text_model_edit.text().strip() or "qwen3.5-flash"
@@ -1631,7 +1721,7 @@ class MainWindow(QMainWindow):
     def _update_banner(self) -> None:
         voice, comments = self._pending()
         if voice:
-            self.banner_label.setText("你修改了术语表 / 音色 / 账号设置，但当前这场语音翻译还在用旧设置。应用时会重连，中断约一两秒。")
+            self.banner_label.setText("你修改了术语表 / 音色 / 账号 / 翻译服务设置，但当前这场语音翻译还在用旧设置。应用时会重连，中断约一两秒。")
         elif comments:
             self.banner_label.setText("你修改了弹幕连接 Key，需要重新连接弹幕才能生效。")
         self.banner.setVisible(voice or comments)
@@ -1784,11 +1874,12 @@ class MainWindow(QMainWindow):
             return
         self._autosave()
         cfg = self.cfg
-        if not cfg["api_key"] or (not cfg["workspace_id"] and not cfg["endpoint_override"]):
+        missing = voice_providers.problem(cfg)
+        if missing:
             self.tabs.setCurrentWidget(self._settings_page)
-            QMessageBox.information(self, APP_TITLE, "请先在「设置」里填写 API Key 和 Workspace ID。")
+            QMessageBox.information(self, APP_TITLE, missing)
             return
-        if cfg["voice_mode"] == "voice_id" and not cfg["voice_id"]:
+        if voice_providers.provider_of(cfg) == "aliyun" and cfg["voice_mode"] == "voice_id" and not cfg["voice_id"]:
             self.tabs.setCurrentWidget(self._voice_page)
             QMessageBox.information(self, APP_TITLE, "你选择了「使用已创建好的音色」，但还没有填音色 ID。")
             return
@@ -1840,6 +1931,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ 服务器实际采用的音色
     def _on_voice_confirmed(self, requested: str, confirmed: str) -> None:
         """服务器回复了它实际采用的设置：把音色显示出来，和软件要求的对不上就明确提示。"""
+        if voice_providers.provider_of(self.cfg) != "aliyun":
+            self.voice_label.setText("")
+            return
         if not confirmed:
             self.voice_label.setStyleSheet(f"color:{theme.MUTED};")
             self.voice_label.setText(f"音色：软件要求的是 {requested or '（未指定）'}，服务器的回复里没有写它采用了哪个。详情见日志。")
@@ -1864,6 +1958,11 @@ class MainWindow(QMainWindow):
         )
         if sent <= 0 and received <= 0:
             self.usage_label.setText("")
+            return
+        if voice_providers.provider_of(self.cfg) != "aliyun":
+            self.usage_label.setText(
+                f"本场：已发送语音 {clock(sent)} · 译音 {clock(received)} · 费用请看 {voice_providers.NAMES[voice_providers.provider_of(self.cfg)].split(' · ')[0]} 的账单"
+            )
             return
         cost = protocol.estimate_cost(self.cfg, sent, received)
         self.usage_label.setText(

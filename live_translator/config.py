@@ -28,6 +28,14 @@ DEFAULTS: dict = {
     "output_device": "",
     "monitor_device": "",
     "output_gain": 1.0,
+    "voice_provider": "aliyun",  # 语音翻译用哪家：aliyun / azure / openai
+    "azure_key": "",
+    "azure_endpoint": "",  # 资源的终结点（或资源名）
+    "azure_voice": "personal-voice",  # personal-voice = 用你自己的声音；也可以填预置音色名
+    "azure_llm": False,  # 用带大模型的翻译（终结点加 setfeature=llm）
+    "openai_key": "",
+    "openai_url": "",  # 留空 = 官方地址
+    "openai_model": "",  # 留空 = gpt-realtime-translate
     "phrases": [],  # 快捷话：[{"id": 文件名, "zh": 中文, "en": 英文}]，声音存在数据文件夹的 phrases 里
     "alert_sound": True,  # 直播中断线时响提示音
     "mic_boost": 1.0,  # 麦克风声音放大倍数（发给翻译前先放大）

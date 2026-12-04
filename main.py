@@ -38,6 +38,12 @@ def selftest(report_path: str) -> int:
         from TikTokLive.client import errors as tiktok_errors
         from TikTokLive.events import CommentEvent, FollowEvent, GiftEvent
 
+        import azure.cognitiveservices.speech as azure_speech
+
+        azure_speech.audio.PushAudioInputStream(
+            stream_format=azure_speech.audio.AudioStreamFormat(samples_per_second=16000, bits_per_sample=16, channels=1)
+        ).close()  # 真的调一次，确认微软语音组件的动态库也打包进来了
+        lines.append(f"azure_speech_loaded=True {azure_speech.__version__}")
         TikTokLiveClient(unique_id="selftest")
         lines.append(f"tiktoklive_loaded=True httpx={httpx.__version__}")
         if audio.sd is None:

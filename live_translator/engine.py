@@ -11,7 +11,7 @@ import time
 import numpy as np
 from PySide6.QtCore import QObject, Signal
 
-from . import audio, comments, config, protocol
+from . import audio, comments, config, protocol, voice_providers
 from .client import TranslatorClient
 
 
@@ -82,6 +82,8 @@ class Engine(QObject):
         self._players: list = []
         self._gain = 1.0
         self._mic_boost = 1.0
+        self._provider = "aliyun"
+        self._switch_to: dict | None = None
         self._latency = LatencyMeter()
         self._received_samples = 0
         self._requested_voice = ""
@@ -121,7 +123,12 @@ class Engine(QObject):
         client = self._client
         if client is None:
             return False
-        client.reconfigure(cfg)
+        if voice_providers.provider_of(cfg) != self._provider:
+            # 换了一家翻译服务：结束当前这家的连接，工作线程会用新的服务接着翻译
+            self._switch_to = dict(cfg)
+            client.stop()
+        else:
+            client.reconfigure(cfg)
         return True
 
     def play_clip(self, mono: np.ndarray, rate: int) -> bool:
@@ -171,18 +178,31 @@ class Engine(QObject):
                     )
                 )
 
-            to_model = audio.Resampler(mic["rate"], protocol.INPUT_RATE)
             self.set_gain(cfg.get("output_gain", 1.0) or 1.0)
             self.set_mic_boost(cfg.get("mic_boost", 1.0) or 1.0)
             self._latency.reset()
-            client = TranslatorClient(cfg, self._on_event_factory(), self._on_status)
-            self._client = client
+            live: dict = {}  # 当前这家服务的连接和配套的重采样器；中途换服务时整个换掉
+
+            def connect_to(settings: dict) -> None:
+                self._provider = voice_providers.provider_of(settings)
+                fresh = voice_providers.make_client(settings, self._on_event_factory(), self._on_status)
+                live["to_model"] = audio.Resampler(mic["rate"], fresh.input_rate)
+                live["sent_before"] = live.get("sent_before", 0.0) + (
+                    live["client"].sent_bytes / (live["client"].input_rate * 2.0) if "client" in live else 0.0
+                )
+                live["client"] = fresh
+                self._client = fresh
+
+            self._switch_to = None
+            connect_to(cfg)
             self._open_log()
+            self._write_log("语音翻译服务", voice_providers.NAMES[self._provider])
             self._received_samples = 0
             self.usage.emit(0.0, 0.0)
             meter = {"n": 0}
 
             def on_audio(mono: np.ndarray) -> None:
+                client, to_model = live["client"], live["to_model"]
                 meter["n"] += 1
                 boost = self._mic_boost
                 if boost != 1.0:
@@ -193,7 +213,10 @@ class Engine(QObject):
                 if meter["n"] % 3 == 0:
                     self.level.emit(rms)
                 if meter["n"] % 50 == 0:
-                    self.usage.emit(client.sent_bytes / 32000.0, self._received_samples / float(protocol.OUTPUT_RATE))
+                    self.usage.emit(
+                        live["sent_before"] + client.sent_bytes / (client.input_rate * 2.0),
+                        self._received_samples / float(protocol.OUTPUT_RATE),
+                    )
                 if self._passthrough:
                     for player, _, direct in self._players:
                         player.push(direct.process(mono))
@@ -202,7 +225,13 @@ class Engine(QObject):
                 client.feed((pcm * 32767.0).astype("<i2").tobytes())
 
             capture = audio.Capture(mic, on_audio)
-            asyncio.run(client.run())
+            while True:
+                asyncio.run(live["client"].run())
+                switch, self._switch_to = self._switch_to, None
+                if switch is None:
+                    break
+                connect_to(switch)
+                self._write_log("语音翻译服务", "切换到 " + voice_providers.NAMES[self._provider])
         except audio.AudioError as exc:
             self.status.emit("fatal", str(exc))
         except Exception as exc:  # 兜底：任何意外都告诉用户，而不是悄悄死掉
@@ -218,6 +247,8 @@ class Engine(QObject):
             self.level.emit(0.0)
 
     def _on_status(self, state: str, message: str) -> None:
+        if state == "stopped" and self._switch_to is not None:
+            return  # 只是在换翻译服务，不是真的停了
         self.status.emit(state, message)
         if state in ("reconnecting", "fatal"):
             self._write_log("状态", message)
@@ -370,7 +401,6 @@ class PhraseMaker(QObject):
             mic = audio.find_device(inputs, cfg.get("input_device", ""))
             if mic is None:
                 raise audio.AudioError("找不到麦克风。请到「直播」页点「刷新设备」重新选择。")
-            to_model = audio.Resampler(mic["rate"], protocol.INPUT_RATE)
             boost = min(8.0, max(0.1, float(cfg.get("mic_boost", 1.0) or 1.0)))
 
             def on_event(kind: str, *args) -> None:
@@ -394,7 +424,8 @@ class PhraseMaker(QObject):
                     state["problem"] = message
                     client.stop()
 
-            client = TranslatorClient(cfg, on_event, on_status)
+            client = voice_providers.make_client(cfg, on_event, on_status)
+            to_model = audio.Resampler(mic["rate"], client.input_rate)
             self._client = client
 
             def on_audio(mono: np.ndarray) -> None:
