@@ -467,3 +467,39 @@ def test_mic_test_tells_quiet_from_dead_device(window, monkeypatch):  # noqa: F8
     pump(0.2)
     w.mic_test_btn.click()
     assert "没有送来任何数据" in w.status_label.text() and "收到 0 块数据" in w.status_label.text()
+
+
+# ---------------------------------------------------------------- 录音和音色在重启后还在
+def test_wav_roundtrip_and_bad_file():
+    mono, rate = voice_enroll.read_wav(voice_enroll.build_wav(tone(1.0), 48000))
+    assert rate == 48000 and mono.size == 48000 and abs(float(np.max(np.abs(mono))) - 0.2) < 0.01
+    with pytest.raises(ValueError):
+        voice_enroll.read_wav(b"not a wav file")
+
+
+def test_recording_and_voice_survive_a_restart(window, tmp_path, monkeypatch):  # noqa: F811
+    """用户反馈：更新之后"试听"变灰、提示没了，以为音色丢了。"""
+    from live_translator.ui import MainWindow
+
+    w = window
+    assert "在安静的环境里点" in w.record_status.text() and not w.preview_btn.isEnabled()
+    w._on_record_finished(tone(12.0), 48000)
+    assert (tmp_path / "voice_sample.wav").exists()  # 录音存进了数据文件夹
+    monkeypatch.setattr(voice_enroll, "create_voice", lambda cfg, wav, name="", http=None: "qwen-translate-vc-mine")
+    w._create_voice()
+    deadline = time.time() + 5
+    while time.time() < deadline and w.voice_id_edit.text() != "qwen-translate-vc-mine":
+        app().processEvents()
+        time.sleep(0.01)
+    w.close()
+
+    again = MainWindow()  # 相当于更新后重新打开
+    try:
+        assert again.voice_id_edit.text() == "qwen-translate-vc-mine" and again.voice_saved.isChecked()
+        assert again.preview_btn.isEnabled() and again.record_btn.text() == "● 重新录"
+        assert "已有创建好的音色，可以直接使用" in again.record_status.text()
+        assert "qwen-translate-vc-mine" in again.record_status.text()
+        mono, rate = again._recording
+        assert rate == 48000 and abs(mono.size / rate - 12.0) < 0.01
+    finally:
+        again.close()

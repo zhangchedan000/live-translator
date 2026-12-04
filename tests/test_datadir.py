@@ -29,9 +29,12 @@ def test_move_to_another_drive_and_back(home):
     config.log_dir().mkdir(parents=True)
     (config.log_dir() / "2026-12-04_153648.txt").write_text("中文：喂喂喂", encoding="utf-8")
     old_config, old_logs = config.config_path(), config.log_dir()
+    config.voice_sample_path().write_bytes(b"RIFFsample")
 
     target = home / "d" / "LiveTranslator数据"
     config.move_data_dir(target)
+    assert config.voice_sample_path() == target / "voice_sample.wav"
+    assert config.voice_sample_path().read_bytes() == b"RIFFsample"  # 录音样本也一起搬
     assert config.custom_data_dir() == target
     assert config.config_path() == target / "config.json" and config.log_dir() == target / "logs"
     assert config.cache_dir() == target / "cache"  # 更新包也下载到这里，不再占 C 盘

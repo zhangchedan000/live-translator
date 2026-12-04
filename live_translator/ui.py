@@ -672,7 +672,8 @@ class MainWindow(QMainWindow):
         record_row.addWidget(self.preview_btn)
         record_row.addWidget(self.create_voice_btn)
         record_row.addWidget(self.record_level, 1)
-        self.record_status = muted(
+        self.record_status = muted("")
+        self._record_hint = (
             f"在安静的环境里点「录一段声音」，用平时直播的语气朗读下面这段话（10 到 20 秒，最长 {voice_enroll.MAX_SECONDS:.0f} 秒自动停）："
         )
         read_aloud = QLabel(voice_enroll.READ_ALOUD)
@@ -715,7 +716,39 @@ class MainWindow(QMainWindow):
         layout.addWidget(muted("拖动后立即生效，翻译进行中也可以调。只能克隆你本人的声音。"))
         root.addWidget(frame)
         root.addStretch(1)
+        self._load_saved_recording()
+        self._show_voice_state()
         return page
+
+    def _load_saved_recording(self) -> None:
+        """上次录的声音存在数据文件夹里，读回来，这样重启或更新之后还能试听。"""
+        try:
+            self._recording = voice_enroll.read_wav(config.voice_sample_path().read_bytes())
+        except (OSError, ValueError):
+            self._recording = None
+        self.preview_btn.setEnabled(self._recording is not None)
+        if self._recording is not None:
+            self.record_btn.setText("● 重新录")
+
+    def _save_recording(self) -> None:
+        if not self._recording:
+            return
+        try:
+            path = config.voice_sample_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(voice_enroll.build_wav(*self._recording))
+        except OSError:
+            pass  # 存不下来只影响以后试听，不影响创建和使用音色
+
+    def _show_voice_state(self) -> None:
+        """没在录音时这一行该显示什么：已经有音色就明确说可以直接用，免得以为要重新录。"""
+        voice = self.voice_id_edit.text().strip()
+        if voice:
+            self._set_record_status(
+                f"已有创建好的音色，可以直接使用，不用重新录：{voice}\n想换一个声音时，再点「重新录」并重新创建即可。", "live"
+            )
+        else:
+            self._set_record_status(self._record_hint)
 
     # ------------------------------------------------------------------ 设置
     def _build_settings_tab(self) -> QWidget:
@@ -1525,6 +1558,7 @@ class MainWindow(QMainWindow):
         self.record_btn.setText("● 重新录")
         self._recording = (mono, rate)
         self.preview_btn.setEnabled(mono.size > 0)
+        self._save_recording()
         problem = voice_enroll.check_recording(mono, rate)
         if problem:
             self.create_voice_btn.setEnabled(False)

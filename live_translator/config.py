@@ -101,6 +101,11 @@ def log_dir() -> Path:
     return custom / "logs" if custom is not None else Path.home() / "Documents" / APP_NAME / "logs"
 
 
+def voice_sample_path() -> Path:
+    """创建音色时录的那段声音。存下来是为了重启后还能试听；音色本身在阿里云，靠音色 ID 使用。"""
+    return config_dir() / "voice_sample.wav"
+
+
 def cache_dir() -> Path:
     """下载的更新包、界面用的小图标等临时文件放这里。指定了数据文件夹就跟着走，不再占 C 盘。"""
     custom = custom_data_dir()
@@ -139,7 +144,10 @@ def move_data_dir(target: Path | None) -> None:
 
     import shutil
 
+    old_sample, new_sample = old_config.parent / "voice_sample.wav", new_config.parent / "voice_sample.wav"
     try:
+        if old_sample.exists():
+            shutil.copy2(old_sample, new_sample)
         if old_config.exists():
             shutil.copy2(old_config, new_config)
         if old_logs.is_dir():
@@ -162,6 +170,7 @@ def move_data_dir(target: Path | None) -> None:
     # 新位置已经生效：把旧位置的文件清掉（设置文件里有密钥，不留两份）。清不掉也不影响使用。
     try:
         old_config.unlink(missing_ok=True)
+        old_sample.unlink(missing_ok=True)
         if old_logs.is_dir():
             for item in old_logs.iterdir():
                 if item.is_file() and (new_logs / item.name).exists():

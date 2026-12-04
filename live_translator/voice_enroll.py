@@ -74,6 +74,19 @@ def build_wav(mono: np.ndarray, rate: int) -> bytes:
     return buffer.getvalue()
 
 
+def read_wav(data: bytes) -> tuple[np.ndarray, int]:
+    """把 build_wav 存下的录音读回来。文件有问题时抛 ValueError。"""
+    try:
+        with wave.open(io.BytesIO(data), "rb") as source:
+            if source.getnchannels() != 1 or source.getsampwidth() != 2:
+                raise ValueError("不是单声道 16 位的录音")
+            rate = source.getframerate()
+            frames = source.readframes(source.getnframes())
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(str(exc)) from exc
+    return np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32767.0, rate
+
+
 def default_name() -> str:
     """音色名只能用字母、数字、下划线，最多 16 个字符。"""
     return "live_" + time.strftime("%m%d_%H%M")
