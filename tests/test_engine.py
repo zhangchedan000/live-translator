@@ -85,7 +85,8 @@ def test_engine_end_to_end(monkeypatch, tmp_path):
 
     app = QApplication.instance() or QApplication([])
     engine = Engine()
-    statuses, texts, levels = [], [], []
+    statuses, texts, levels, voices = [], [], [], []
+    engine.voice_confirmed.connect(lambda requested, confirmed: voices.append((requested, confirmed)))
     engine.status.connect(lambda s, m: statuses.append((s, m)))
     engine.text.connect(lambda side, t, final: texts.append((side, t, final)))
     engine.level.connect(levels.append)
@@ -142,6 +143,10 @@ def test_engine_end_to_end(monkeypatch, tmp_path):
     assert len(logs) == 1
     content = logs[0].read_text(encoding="utf-8")
     assert "中文：大家好" in content and "英文：Hello everyone" in content
+    # 日志里留有"发了什么设置、服务器确认了什么"，音色不对时可以对照
+    assert "发给服务器的设置：" in content and '"enable_voice_clone": true' in content
+    assert "服务器确认的设置：" in content and "sk-test" not in content  # 密钥不会写进日志
+    assert voices == [("default", "default")]
 
     box["loop"].call_soon_threadsafe(box["stop"].set)
     thread.join(5)

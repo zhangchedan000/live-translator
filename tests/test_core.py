@@ -53,6 +53,7 @@ def test_session_update_new_model_clone_once_with_glossary():
     assert session["enable_voice_clone"] is True
     assert session["voice_clone_options"] == {"frequency": "once"}
     assert session["voice"] == "default"
+    assert session["audio"] == {"output": {"voice": "default"}}
 
 
 def test_session_update_voice_modes():
@@ -65,6 +66,22 @@ def test_session_update_voice_modes():
     assert fallback["voice"] == "Tina"
 
 
+def test_new_model_voice_is_also_sent_where_the_server_actually_reads_it():
+    """在用户电脑上实测过：qwen3.8 只有写在 audio.output.voice 的音色才会真的生效，
+    只写 session.voice 时服务器回显了它，播出来的却还是默认的女声 Tina。"""
+    mine = "qwen-translate-vc-live_1204_1541-voice-x"
+    saved = protocol.build_session_update(base_cfg(voice_mode="voice_id", voice_id=mine))["session"]
+    assert saved["voice"] == mine and saved["audio"]["output"]["voice"] == mine
+    preset = protocol.build_session_update(base_cfg(voice_mode="preset", voice_preset="Cherry"))["session"]
+    assert preset["audio"]["output"]["voice"] == "Cherry"
+    once = protocol.build_session_update(base_cfg(voice_mode="clone_once"))["session"]
+    assert once["audio"]["output"]["voice"] == "default"
+    legacy = protocol.build_session_update(
+        base_cfg(model="qwen3.5-livetranslate-flash-realtime", voice_mode="voice_id", voice_id=mine)
+    )["session"]
+    assert legacy["voice"] == mine and "audio" not in legacy  # 旧版模型按文档只用 session.voice
+
+
 def test_session_update_legacy_model_layout():
     session = protocol.build_session_update(base_cfg(model="qwen3.5-livetranslate-flash-realtime"))["session"]
     assert session["modalities"] == ["text", "audio"]
@@ -74,7 +91,13 @@ def test_session_update_legacy_model_layout():
 
 def test_parse_events():
     pcm = b"\x01\x00\x02\x00"
-    assert protocol.parse_event({"type": "session.updated"}) == [("ready",)]
+    assert protocol.parse_event({"type": "session.updated"}) == [("session", "updated", {}), ("ready",)]
+    assert protocol.parse_event({"type": "session.created", "session": {"voice": "Tina"}}) == [
+        ("session", "created", {"voice": "Tina"})
+    ]
+    assert protocol.confirmed_voice({"audio": {"output": {"voice": "v-new"}}, "voice": "v-old"}) == "v-new"
+    assert protocol.confirmed_voice({"voice": "Tina"}) == "Tina"
+    assert protocol.confirmed_voice({"audio": "weird"}) == "" and protocol.confirmed_voice({}) == ""
     assert protocol.parse_event({"type": "response.audio.delta", "delta": base64.b64encode(pcm).decode()}) == [
         ("audio", pcm)
     ]
@@ -142,7 +165,8 @@ def test_resampler_chunking_is_seamless():
 class FakeServer:
     """模拟千问服务：检查鉴权和握手，收到音频就回一段译音和字幕。"""
 
-    def __init__(self, drop_first=False, reject_setup=None, send_error_after=None):
+    def __init__(self, drop_first=False, reject_setup=None, send_error_after=None, force_voice=None):
+        self.force_voice = force_voice  # 模拟服务器不理会要求的音色、自己换一个
         self.drop_first = drop_first
         self.reject_setup = reject_setup
         self.send_error_after = send_error_after
@@ -163,8 +187,10 @@ class FakeServer:
         if self.reject_setup:
             await ws.send(json.dumps({"type": "error", "error": self.reject_setup}))
             return
-        await ws.send(json.dumps({"type": "session.created"}))
-        await ws.send(json.dumps({"type": "session.updated"}))
+        await ws.send(json.dumps({"type": "session.created", "session": {"audio": {"output": {"voice": "Tina"}}}}))
+        requested = ((setup["session"].get("audio") or {}).get("output") or {}).get("voice")
+        confirmed = self.force_voice or requested or "Tina"  # 和真实服务器一样：只认 audio.output.voice
+        await ws.send(json.dumps({"type": "session.updated", "session": {"audio": {"output": {"voice": confirmed}}}}))
         if self.drop_first and number == 1:
             await ws.close(code=1011, reason="boom")
             return
@@ -426,3 +452,15 @@ def test_client_reconfigure_to_invalid_settings_reports_clearly():
 
     asyncio.run(scenario())
     assert statuses[-1] == ("fatal", "还没有填写 API Key，请到「设置」里填写。")
+
+
+def test_client_reports_what_was_sent_and_what_the_server_confirmed():
+    server = FakeServer(force_voice="Tina")
+    events, statuses = run_client(server, {"voice_mode": "voice_id", "voice_id": "qwen-translate-vc-mine"},
+                                  stop_when=got_translation)
+    sent = [e for e in events if e[0] == "sent"]
+    assert sent and sent[0][1]["voice"] == "qwen-translate-vc-mine"
+    assert sent[0][1]["voice_clone_options"] == {"frequency": "never"} and "api_key" not in json.dumps(sent[0][1])
+    sessions = [e for e in events if e[0] == "session"]
+    assert [e[1] for e in sessions] == ["created", "updated"]
+    assert protocol.confirmed_voice(sessions[1][2]) == "Tina"  # 服务器没照办，这里能看出来

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import threading
 
 import numpy as np
@@ -22,6 +23,8 @@ class Engine(QObject):
     notice = Signal(str)
     # (已发送的语音秒数, 已收到的译音秒数)，大约每秒更新一次
     usage = Signal(float, float)
+    # (软件要求的音色, 服务器确认采用的音色)
+    voice_confirmed = Signal(str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -32,6 +35,7 @@ class Engine(QObject):
         self._players: list = []
         self._gain = 1.0
         self._received_samples = 0
+        self._requested_voice = ""
         self._log = None
 
     # ---- 界面调用 ----
@@ -179,6 +183,17 @@ class Engine(QObject):
             elif kind == "error":
                 self.notice.emit(args[0])
                 self._write_log("报错", args[0])
+            elif kind == "sent":
+                self._requested_voice = str(args[0].get("voice") or "")
+                self._write_log("发给服务器的设置", json.dumps(args[0], ensure_ascii=False))
+            elif kind == "session":
+                stage, session = args[0], args[1]
+                self._write_log(
+                    "服务器确认的设置" if stage == "updated" else "服务器的初始设置",
+                    json.dumps(session, ensure_ascii=False)[:4000],
+                )
+                if stage == "updated":
+                    self.voice_confirmed.emit(self._requested_voice, protocol.confirmed_voice(session))
 
         return on_event
 

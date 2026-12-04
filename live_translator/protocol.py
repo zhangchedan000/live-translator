@@ -109,6 +109,11 @@ def build_session_update(cfg: dict) -> dict:
     else:
         session["voice"] = (cfg.get("voice_preset") or "Tina").strip() or "Tina"
 
+    if not is_legacy_model(model):
+        # 实测（2026-12）：qwen3.8 只认 session.audio.output.voice。只写在 session.voice 时服务器会把它原样
+        # 回显，但实际播出的仍是默认音色 Tina，预设音色和克隆音色都是如此。所以两个位置都写上。
+        session["audio"] = {"output": {"voice": session["voice"]}}
+
     return {"type": "session.update", "session": session}
 
 
@@ -142,8 +147,11 @@ def parse_event(evt: dict) -> list[tuple]:
         err = evt.get("error") if isinstance(evt.get("error"), dict) else evt
         return [("error", str(err.get("code") or ""), str(err.get("message") or json.dumps(evt, ensure_ascii=False)))]
 
+    if etype == "session.created":
+        return [("session", "created", evt.get("session") if isinstance(evt.get("session"), dict) else {})]
     if etype == "session.updated":
-        return [("ready",)]
+        # 服务器把它实际采用的设置发回来了：先交出去留作核对，再报告"准备好了"
+        return [("session", "updated", evt.get("session") if isinstance(evt.get("session"), dict) else {}), ("ready",)]
     if etype == "session.finished":
         return [("finished",)]
 
@@ -178,6 +186,15 @@ def parse_event(evt: dict) -> list[tuple]:
         return [("usage", usage)] if isinstance(usage, dict) else []
 
     return []
+
+
+def confirmed_voice(session: dict) -> str:
+    """从服务器回复的会话设置里找出它实际采用的音色。不同版本放的位置不一样。"""
+    output = (session.get("audio") or {}).get("output") if isinstance(session.get("audio"), dict) else None
+    for candidate in ((output or {}).get("voice") if isinstance(output, dict) else None, session.get("voice")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return ""
 
 
 def explain_error(code: str, message: str) -> str:

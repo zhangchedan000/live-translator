@@ -413,3 +413,15 @@ def test_quick_service_chooser_stays_in_sync_with_settings(window, tmp_path):
     assert "谷歌翻译" in w.translate_status.text()
     w.provider_box.setCurrentIndex(w.provider_box.findData("tencent"))  # 在设置页改，弹幕区跟着变
     assert w.quick_provider_box.currentData() == "tencent"
+
+
+def test_confirmed_voice_is_shown_and_mismatch_is_flagged(window):
+    w = window
+    w._on_voice_confirmed("qwen-translate-vc-mine", "qwen-translate-vc-mine")
+    assert "服务器已确认采用 qwen-translate-vc-mine" in w.voice_label.text()
+    w._on_voice_confirmed("qwen-translate-vc-mine", "Tina")
+    assert "音色不一致" in w.voice_label.text() and "Tina" in w.voice_label.text()
+    w._on_voice_confirmed("qwen-translate-vc-mine", "")
+    assert "没有写它采用了哪个" in w.voice_label.text()
+    w._on_status("stopped", "已停止")
+    assert w.voice_label.text() == ""

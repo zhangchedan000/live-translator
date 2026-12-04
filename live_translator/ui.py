@@ -164,6 +164,7 @@ class MainWindow(QMainWindow):
         self.engine.level.connect(self._on_level)
         self.engine.notice.connect(self._on_notice)
         self.engine.usage.connect(self._on_usage)
+        self.engine.voice_confirmed.connect(self._on_voice_confirmed)
         self.recorder = Recorder(voice_enroll.MAX_SECONDS, self)
         self.recorder.progress.connect(self._on_record_progress)
         self.recorder.level.connect(self._on_record_level)
@@ -398,9 +399,11 @@ class MainWindow(QMainWindow):
         level_row.addWidget(level_caption)
         level_row.addWidget(self.level_bar, 1)
         self.usage_label = muted("")
+        self.voice_label = muted("")
         status_box.addLayout(status_row)
         status_box.addLayout(level_row)
         status_box.addWidget(self.usage_label)
+        status_box.addWidget(self.voice_label)
 
         row.addWidget(self.start_btn)
         row.addWidget(self.passthrough_btn)
@@ -1404,6 +1407,19 @@ class MainWindow(QMainWindow):
             self.hotkey_status.setText(f"{reason}目前只在本软件窗口处于最前面时按 {key} 才有效。可以换一个键试试。")
         self._update_passthrough_text()
 
+    # ------------------------------------------------------------------ 服务器实际采用的音色
+    def _on_voice_confirmed(self, requested: str, confirmed: str) -> None:
+        """服务器回复了它实际采用的设置：把音色显示出来，和软件要求的对不上就明确提示。"""
+        if not confirmed:
+            self.voice_label.setStyleSheet(f"color:{theme.MUTED};")
+            self.voice_label.setText(f"音色：软件要求的是 {requested or '（未指定）'}，服务器的回复里没有写它采用了哪个。详情见日志。")
+        elif requested and confirmed != requested:
+            self.voice_label.setStyleSheet(f"color:{theme.WARNING};")
+            self.voice_label.setText(f"音色不一致：软件要求的是 {requested}，但服务器实际采用的是 {confirmed}。")
+        else:
+            self.voice_label.setStyleSheet(f"color:{theme.MUTED};")
+            self.voice_label.setText(f"音色：服务器已确认采用 {confirmed}")
+
     # ------------------------------------------------------------------ 用量
     def _on_usage(self, sent: float, received: float) -> None:
         self._usage = (sent, received)
@@ -1532,6 +1548,7 @@ class MainWindow(QMainWindow):
             self.src_partial.setText("")
             self.tgt_partial.setText("")
             self.timer_label.setText("")
+            self.voice_label.setText("")
             self._update_banner()
         if state == "fatal":
             QMessageBox.warning(self, APP_TITLE, message)

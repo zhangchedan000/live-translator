@@ -97,6 +97,7 @@ class TranslatorClient:
             except protocol.ConfigError as exc:
                 self.on_status("fatal", str(exc))
                 return
+            self.on_event("sent", protocol.build_session_update(self.cfg)["session"])
             self.on_status(state, note)
             state, note = "reconnecting", "正在连接翻译服务…"
             reason = ""
@@ -203,6 +204,9 @@ class TranslatorClient:
         async def wait() -> None:
             async for raw in ws:
                 for event in self._parse(raw):
+                    if event[0] == "session":
+                        self.on_event(*event)
+                        continue
                     if event[0] == "ready":
                         return
                     if event[0] == "error":
