@@ -89,6 +89,7 @@ QLabel#partial {{ color: {MUTED}; font-size: 12pt; padding: 2px 4px; }}
 QLabel#pill {{ background: {SURFACE_2}; border: 1px solid {BORDER}; border-radius: 12px; padding: 3px 12px; font-size: 9pt; }}
 
 QFrame#card {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 10px; }}
+QFrame#subcard {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 8px; }}
 QFrame#banner {{ background: #3a2f12; border: 1px solid #6b5416; border-radius: 8px; }}
 QFrame#banner QLabel {{ color: #ffd98a; }}
 

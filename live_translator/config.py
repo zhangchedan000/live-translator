@@ -33,6 +33,18 @@ DEFAULTS: dict = {
     "text_model": "qwen3.5-flash",
     "euler_api_key": "",  # 可选：EulerStream 的 Key，用来提高弹幕连接的额度
     "text_endpoint_override": "",  # 一般留空
+    # 弹幕翻译用哪家服务：aliyun / custom / tencent / baidu / google_free
+    "comment_provider": "aliyun",
+    "comment_fallback": "",  # 备用服务，空 = 不用
+    "llm_preset": "siliconflow",
+    "llm_base_url": "https://api.siliconflow.cn/v1",
+    "llm_api_key": "",
+    "llm_model": "Qwen/Qwen2.5-7B-Instruct",
+    "tencent_secret_id": "",
+    "tencent_secret_key": "",
+    "tencent_region": "ap-guangzhou",
+    "baidu_app_id": "",
+    "baidu_secret": "",
     # 快捷键、创建音色、费用估算
     "passthrough_hotkey": "F9",
     "voice_target_model": "",  # 创建音色时的"适用模型"，留空 = 用语音翻译模型

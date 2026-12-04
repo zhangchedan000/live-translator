@@ -119,6 +119,12 @@ def clock(seconds: float) -> str:
     return f"{total // 3600:02d}:{total % 3600 // 60:02d}:{total % 60:02d}"
 
 
+class _Tester(QObject):
+    """「测试翻译」要联网，放到后台线程做。"""
+
+    done = Signal(str, bool)  # (结果文字, 是否成功)
+
+
 class _Enroller(QObject):
     """创建音色要联网，放到后台线程做，结果用信号送回界面。"""
 
@@ -149,6 +155,8 @@ class MainWindow(QMainWindow):
         self._enroller = _Enroller(self)
         self._enroller.done.connect(self._on_voice_created)
         self._enroller.failed.connect(self._on_voice_failed)
+        self._tester = _Tester(self)
+        self._tester.done.connect(self._on_test_done)
         self._recording = None  # (单声道数组, 采样率)
         self._usage = (0.0, 0.0)
         self.comment_engine = CommentEngine(self)
@@ -581,7 +589,7 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 8, 0, 0)
         root.setSpacing(10)
 
-        frame, layout = make_card("阿里云百炼账号　·　语音翻译和弹幕翻译共用")
+        frame, layout = make_card("阿里云百炼账号　·　语音翻译用；弹幕翻译选“阿里云千问”时也用它")
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(10)
@@ -612,21 +620,20 @@ class MainWindow(QMainWindow):
         self.model_box.setEditable(True)
         self.model_box.addItems(MODELS)
         self.model_box.setCurrentText(self.cfg["model"])
-        self.text_model_edit = QLineEdit(self.cfg["text_model"])
-        self.text_model_edit.setPlaceholderText("qwen3.5-flash")
         self.endpoint_edit = QLineEdit(self.cfg["endpoint_override"])
         self.endpoint_edit.setPlaceholderText("一般留空")
         grid.addLayout(field("API Key", key_box), 0, 0)
         grid.addLayout(field("Workspace ID（业务空间 ID）", self.workspace_edit), 0, 1)
         grid.addLayout(field("地域", self.region_box), 1, 0)
         grid.addLayout(field("语音翻译模型", self.model_box), 1, 1)
-        grid.addLayout(field("弹幕翻译模型", self.text_model_edit), 2, 0)
-        grid.addLayout(field("自定义语音服务地址", self.endpoint_edit), 2, 1)
+        grid.addLayout(field("自定义语音服务地址", self.endpoint_edit), 2, 0)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         layout.addLayout(grid)
         layout.addWidget(muted("API Key 和 Workspace ID 在阿里云百炼控制台获取，两者必须属于上面选择的同一个地域。"))
         root.addWidget(frame)
+
+        root.addWidget(self._build_comment_service_card())
 
         frame, layout = make_card("弹幕连接")
         self.euler_edit = QLineEdit(self.cfg["euler_api_key"])
@@ -682,11 +689,164 @@ class MainWindow(QMainWindow):
         root.addWidget(frame)
         root.addStretch(1)
 
-        for edit in (self.key_edit, self.workspace_edit, self.text_model_edit, self.endpoint_edit, self.euler_edit):
+        for edit in (self.key_edit, self.workspace_edit, self.endpoint_edit, self.euler_edit):
             edit.textChanged.connect(self._changed)
         self.region_box.currentIndexChanged.connect(self._changed)
         self.model_box.currentTextChanged.connect(self._changed)
         return page
+
+    def _build_comment_service_card(self) -> QFrame:
+        frame, layout = make_card("弹幕翻译用哪家服务")
+        choose = QHBoxLayout()
+        choose.setSpacing(12)
+        self.provider_box = QComboBox()
+        self.fallback_box = QComboBox()
+        self.fallback_box.addItem("不使用备用", "")
+        for key, name in comments.PROVIDERS:
+            self.provider_box.addItem(name, key)
+            self.fallback_box.addItem(name, key)
+        self.provider_box.setCurrentIndex(max(0, self.provider_box.findData(self.cfg["comment_provider"])))
+        self.fallback_box.setCurrentIndex(max(0, self.fallback_box.findData(self.cfg["comment_fallback"])))
+        self.test_btn = QPushButton("测试翻译")
+        self.test_btn.setObjectName("accent")
+        self.test_btn.clicked.connect(self._test_translation)
+        test_col = QVBoxLayout()
+        test_col.addStretch(1)
+        test_col.addWidget(self.test_btn)
+        choose.addLayout(field("翻译服务", self.provider_box), 1)
+        choose.addLayout(field("备用服务（主服务出错时自动切换）", self.fallback_box), 1)
+        choose.addLayout(test_col)
+        layout.addLayout(choose)
+        self.test_status = muted("填好后点「测试翻译」，会用上面选的翻译服务翻一条示例评论，马上知道通不通。")
+        layout.addWidget(self.test_status)
+
+        # 各家服务各自要填的内容：只显示当前选中的（主服务或备用）那几组
+        self.provider_groups: dict[str, QWidget] = {}
+
+        def group(key: str, title: str, tip: str) -> QGridLayout:
+            box = QFrame()
+            box.setObjectName("subcard")
+            inner = QVBoxLayout(box)
+            inner.setContentsMargins(12, 10, 12, 10)
+            inner.setSpacing(8)
+            head = QLabel(title)
+            head.setObjectName("cardTitle")
+            inner.addWidget(head)
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(12)
+            inner.addLayout(grid)
+            inner.addWidget(muted(tip))
+            layout.addWidget(box)
+            self.provider_groups[key] = box
+            return grid
+
+        grid = group("aliyun", "阿里云千问", "使用上面“阿里云百炼账号”里的 API Key 和 Workspace ID。翻译自然，名字能转成中文，能判断提问。")
+        self.text_model_edit = QLineEdit(self.cfg["text_model"])
+        self.text_model_edit.setPlaceholderText("qwen3.5-flash")
+        grid.addLayout(field("模型", self.text_model_edit), 0, 0)
+
+        grid = group(
+            "custom", "其他大模型",
+            "任何兼容 OpenAI 接口的服务都可以。选一个预设会自动填好地址和推荐模型，你只需要填 Key（本地 Ollama 不用填）。效果和千问类似。",
+        )
+        self.preset_box = QComboBox()
+        for key, (name, _, _) in comments.LLM_PRESETS.items():
+            self.preset_box.addItem(name, key)
+        self.preset_box.setCurrentIndex(max(0, self.preset_box.findData(self.cfg["llm_preset"])))
+        self.preset_box.activated.connect(self._apply_preset)  # 只在用户亲手选的时候才覆盖地址和模型
+        self.llm_url_edit = QLineEdit(self.cfg["llm_base_url"])
+        self.llm_url_edit.setPlaceholderText("https://…/v1")
+        self.llm_key_edit = QLineEdit(self.cfg["llm_api_key"])
+        self.llm_key_edit.setEchoMode(QLineEdit.Password)
+        self.llm_model_edit = QLineEdit(self.cfg["llm_model"])
+        grid.addLayout(field("预设", self.preset_box), 0, 0)
+        grid.addLayout(field("服务地址", self.llm_url_edit), 0, 1)
+        grid.addLayout(field("API Key", self.llm_key_edit), 1, 0)
+        grid.addLayout(field("模型", self.llm_model_edit), 1, 1)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+
+        grid = group(
+            "tencent", "腾讯云机器翻译",
+            "在腾讯云控制台开通“机器翻译”，再到“访问管理 → API 密钥”拿 SecretId 和 SecretKey。速度快，免费额度大；名字只能简单翻译，提问靠本地规则判断。",
+        )
+        self.tencent_id_edit = QLineEdit(self.cfg["tencent_secret_id"])
+        self.tencent_key_edit = QLineEdit(self.cfg["tencent_secret_key"])
+        self.tencent_key_edit.setEchoMode(QLineEdit.Password)
+        self.tencent_region_box = QComboBox()
+        self.tencent_region_box.setEditable(True)
+        self.tencent_region_box.addItems(comments.TENCENT_REGIONS)
+        self.tencent_region_box.setCurrentText(self.cfg["tencent_region"])
+        grid.addLayout(field("SecretId", self.tencent_id_edit), 0, 0)
+        grid.addLayout(field("SecretKey", self.tencent_key_edit), 0, 1)
+        grid.addLayout(field("地域", self.tencent_region_box), 0, 2)
+
+        grid = group(
+            "baidu", "百度翻译",
+            "在百度翻译开放平台开通“通用文本翻译”，拿到 APP ID 和密钥。免费档每秒只能请求 1 次，弹幕很多时会比其他服务慢。",
+        )
+        self.baidu_id_edit = QLineEdit(self.cfg["baidu_app_id"])
+        self.baidu_secret_edit = QLineEdit(self.cfg["baidu_secret"])
+        self.baidu_secret_edit.setEchoMode(QLineEdit.Password)
+        grid.addLayout(field("APP ID", self.baidu_id_edit), 0, 0)
+        grid.addLayout(field("密钥", self.baidu_secret_edit), 0, 1)
+
+        group(
+            "google_free", "谷歌翻译（免费接口）",
+            "不用填任何东西。它是谷歌翻译网页版背后的接口，不是官方开放的，可能被限流或突然失效，建议只当备用。",
+        )
+
+        for edit in (self.text_model_edit, self.llm_url_edit, self.llm_key_edit, self.llm_model_edit,
+                     self.tencent_id_edit, self.tencent_key_edit, self.baidu_id_edit, self.baidu_secret_edit):
+            edit.textChanged.connect(self._changed)
+        self.tencent_region_box.currentTextChanged.connect(self._changed)
+        for box in (self.provider_box, self.fallback_box):
+            box.currentIndexChanged.connect(self._show_provider_groups)
+            box.currentIndexChanged.connect(self._changed)
+        self._show_provider_groups()
+        return frame
+
+    def _show_provider_groups(self, *args) -> None:
+        chosen = {self.provider_box.currentData(), self.fallback_box.currentData()}
+        for key, box in self.provider_groups.items():
+            box.setVisible(key in chosen)
+
+    def _apply_preset(self, *args) -> None:
+        _, url, model = comments.LLM_PRESETS[self.preset_box.currentData()]
+        if url:
+            self.llm_url_edit.setText(url)
+            self.llm_model_edit.setText(model)
+        self._changed()
+
+    def _test_translation(self) -> None:
+        self._autosave()
+        provider = self.provider_box.currentData()
+        cfg = dict(self.cfg)
+        problem = comments.provider_problem(cfg, provider)
+        if problem:
+            self._set_test_status(f"{problem}，填好再测试。", False)
+            return
+        self.test_btn.setEnabled(False)
+        self._set_test_status(f"正在用 {comments.PROVIDER_NAMES[provider]} 翻译示例评论 “Do you have it in blue?” …", None)
+
+        def work() -> None:
+            try:
+                self._tester.done.emit("测试成功，翻译结果 → " + comments.test_translation(cfg, provider), True)
+            except comments.TranslateError as exc:
+                self._tester.done.emit(f"测试失败：{exc}", False)
+            except Exception as exc:
+                self._tester.done.emit(f"测试失败：{type(exc).__name__}: {exc}", False)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_test_done(self, text: str, ok: bool) -> None:
+        self.test_btn.setEnabled(True)
+        self._set_test_status(text, ok)
+
+    def _set_test_status(self, text: str, ok: bool | None) -> None:
+        color = theme.MUTED if ok is None else (theme.SUCCESS if ok else theme.DANGER)
+        self.test_status.setStyleSheet(f"color:{color};")
+        self.test_status.setText(text)
 
     # ------------------------------------------------------------------ 保存与应用
     def _changed(self, *args) -> None:
@@ -718,6 +878,17 @@ class MainWindow(QMainWindow):
         cfg["tiktok_username"] = self.username_edit.text().strip().lstrip("@")
         cfg["text_model"] = self.text_model_edit.text().strip() or "qwen3.5-flash"
         cfg["euler_api_key"] = self.euler_edit.text().strip()
+        cfg["comment_provider"] = self.provider_box.currentData()
+        cfg["comment_fallback"] = self.fallback_box.currentData()
+        cfg["llm_preset"] = self.preset_box.currentData()
+        cfg["llm_base_url"] = self.llm_url_edit.text().strip()
+        cfg["llm_api_key"] = self.llm_key_edit.text().strip()
+        cfg["llm_model"] = self.llm_model_edit.text().strip()
+        cfg["tencent_secret_id"] = self.tencent_id_edit.text().strip()
+        cfg["tencent_secret_key"] = self.tencent_key_edit.text().strip()
+        cfg["tencent_region"] = self.tencent_region_box.currentText().strip() or "ap-guangzhou"
+        cfg["baidu_app_id"] = self.baidu_id_edit.text().strip()
+        cfg["baidu_secret"] = self.baidu_secret_edit.text().strip()
         cfg["passthrough_hotkey"] = self.hotkey_box.currentText()
         cfg["voice_target_model"] = self.voice_target_edit.text().strip()
         cfg["price_in"] = self._number(self.price_in_edit.text())
@@ -1053,16 +1224,12 @@ class MainWindow(QMainWindow):
         self.username_edit.setToolTip("弹幕连接中不能改用户名，断开后再改。")
 
     def _update_translate_status(self, problem: str = "") -> None:
-        """弹幕翻译这一行：说清楚现在有没有在翻译，没有的话是为什么。"""
+        """弹幕翻译这一行：说清楚现在有没有在翻译、用的哪家，没有的话是为什么。"""
+        ready, text = comments.describe(self.cfg)
         if problem:
-            self.translate_status.setStyleSheet(f"color:{theme.WARNING};")
-            self.translate_status.setText(problem)
-        elif not self.cfg["api_key"]:
-            self.translate_status.setStyleSheet(f"color:{theme.WARNING};")
-            self.translate_status.setText(comments.NO_KEY_NOTICE)
-        else:
-            self.translate_status.setStyleSheet(f"color:{theme.MUTED};")
-            self.translate_status.setText(f"翻译已开启 · 模型 {self.cfg['text_model']}")
+            ready, text = False, problem
+        self.translate_status.setStyleSheet(f"color:{theme.MUTED if ready else theme.WARNING};")
+        self.translate_status.setText(text)
 
     def _on_comment_status(self, state: str, message: str) -> None:
         if state == "warning":

@@ -323,10 +323,14 @@ def test_translation_status_line_explains_why_nothing_is_translated(window):
     w._on_comment_status("warning", w.translate_status.text())
     w._on_comment_status("live", "已连上 @x 的直播间")
     assert "还没有填写 API Key" in w.translate_status.text() and "已连上" in w.comment_status.text()
-    # 填上 Key：马上变成"已开启"，并写明用的模型
+    # 只填了 Key 还不够，会接着提示缺 Workspace ID
     w.key_edit.setText("sk-abc")
     w._autosave()
-    assert "翻译已开启" in w.translate_status.text() and "qwen3.5-flash" in w.translate_status.text()
+    assert "Workspace ID" in w.translate_status.text()
+    # 都填上：马上变成"已开启"，并写明用的是哪家
+    w.workspace_edit.setText("ws-1")
+    w._autosave()
+    assert "翻译已开启" in w.translate_status.text() and "阿里云千问" in w.translate_status.text()
     # 翻译出错时显示原因，恢复后回到正常
     w._on_comment_status("warning", "弹幕翻译被拒绝：API Key 无效或和地域不匹配。")
     assert "API Key 无效" in w.translate_status.text()
