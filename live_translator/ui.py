@@ -49,7 +49,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_TITLE, VERSION, audio, config, hotkeys, protocol, theme, voice_enroll
+from . import APP_TITLE, VERSION, audio, comments, config, hotkeys, protocol, theme, voice_enroll
 from .engine import CommentEngine, Engine, Preview, Recorder
 
 MODELS = [
@@ -189,6 +189,7 @@ class MainWindow(QMainWindow):
         self.hotkey = hotkeys.GlobalHotkey(QApplication.instance(), self.passthrough_btn.toggle)
         self._apply_hotkey()
         self._update_usage()
+        self._update_translate_status()
 
         self._refresh_devices(rescan=False)
         self._set_state("idle", "未开始")
@@ -364,6 +365,9 @@ class MainWindow(QMainWindow):
 
         self.comment_status = muted("未连接。可以在开播前先点连接，开播后会自动连上。")
         layout.addWidget(self.comment_status)
+        # 翻译状态单独一行，不会被"已连上"之类的连接状态盖掉
+        self.translate_status = muted("")
+        layout.addWidget(self.translate_status)
 
         self.pending_box = QWidget()
         pending_layout = QVBoxLayout(self.pending_box)
@@ -738,6 +742,7 @@ class MainWindow(QMainWindow):
             self.saved_label.setText(f"保存失败：{exc}")
         self._update_glossary_count()
         self._update_usage()  # 单价或地域改了，费用估算马上跟着变
+        self._update_translate_status()
         # 弹幕翻译：不用断开，直接换用新设置
         if self.comment_engine.is_running():
             self.comment_engine.update_cfg(cfg)
@@ -1047,14 +1052,31 @@ class MainWindow(QMainWindow):
         self.username_edit.setEnabled(False)
         self.username_edit.setToolTip("弹幕连接中不能改用户名，断开后再改。")
 
+    def _update_translate_status(self, problem: str = "") -> None:
+        """弹幕翻译这一行：说清楚现在有没有在翻译，没有的话是为什么。"""
+        if problem:
+            self.translate_status.setStyleSheet(f"color:{theme.WARNING};")
+            self.translate_status.setText(problem)
+        elif not self.cfg["api_key"]:
+            self.translate_status.setStyleSheet(f"color:{theme.WARNING};")
+            self.translate_status.setText(comments.NO_KEY_NOTICE)
+        else:
+            self.translate_status.setStyleSheet(f"color:{theme.MUTED};")
+            self.translate_status.setText(f"翻译已开启 · 模型 {self.cfg['text_model']}")
+
     def _on_comment_status(self, state: str, message: str) -> None:
+        if state == "warning":
+            self._update_translate_status(message)
+            return
+        if state == "translating":
+            self._update_translate_status()
+            return
         color = theme.STATE_COLORS.get(state, theme.MUTED)
         self.comment_status.setStyleSheet(f"color:{color};")
         self.comment_status.setText(message)
-        if state != "warning":
-            short = {"connecting": "连接中", "reconnecting": "等待中", "live": "已连接",
-                     "stopped": "未连接", "fatal": "出错"}.get(state, message)
-            self._set_pill(self.comment_pill, "弹幕", state, short)
+        short = {"connecting": "连接中", "reconnecting": "等待中", "live": "已连接",
+                 "stopped": "未连接", "fatal": "出错"}.get(state, message)
+        self._set_pill(self.comment_pill, "弹幕", state, short)
         if state in ("stopped", "fatal"):
             self.comment_btn.setEnabled(True)
             self.comment_btn.setText("连接弹幕")

@@ -309,5 +309,26 @@ def test_status_pills_follow_state(window):
     assert "翻译中" in window.voice_pill.text() and theme.SUCCESS in window.voice_pill.text()
     window._on_comment_status("live", "已连上 @x 的直播间")
     assert "已连接" in window.comment_pill.text()
-    window._on_comment_status("warning", "没有填写 API Key")
-    assert "已连接" in window.comment_pill.text() and "API Key" in window.comment_status.text()
+    window._on_comment_status("warning", "弹幕翻译服务返回 500")
+    assert "已连接" in window.comment_pill.text()
+    assert "已连上" in window.comment_status.text()  # 连接状态没有被翻译的提示盖掉
+    assert "500" in window.translate_status.text()
+
+
+def test_translation_status_line_explains_why_nothing_is_translated(window):
+    w = window
+    # 没填 Key：一打开就写明原因
+    assert "还没有填写 API Key" in w.translate_status.text()
+    # 连上直播间之后，这句话还在（之前的版本会被"已连上"盖掉）
+    w._on_comment_status("warning", w.translate_status.text())
+    w._on_comment_status("live", "已连上 @x 的直播间")
+    assert "还没有填写 API Key" in w.translate_status.text() and "已连上" in w.comment_status.text()
+    # 填上 Key：马上变成"已开启"，并写明用的模型
+    w.key_edit.setText("sk-abc")
+    w._autosave()
+    assert "翻译已开启" in w.translate_status.text() and "qwen3.5-flash" in w.translate_status.text()
+    # 翻译出错时显示原因，恢复后回到正常
+    w._on_comment_status("warning", "弹幕翻译被拒绝：API Key 无效或和地域不匹配。")
+    assert "API Key 无效" in w.translate_status.text()
+    w._on_comment_status("translating", "翻译已恢复正常")
+    assert "翻译已开启" in w.translate_status.text()

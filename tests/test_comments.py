@@ -275,3 +275,89 @@ def test_pipeline_update_cfg_takes_effect_without_reconnecting():
     assert body["model"] == "my-model"
     assert json.loads(body["messages"][1]["content"])["glossary"] == {"fleece": "加绒"}
     assert len(source.script) == 0 and statuses[0] == ("warning", statuses[0][1])  # 来源没有被重启过
+
+
+def test_pipeline_reports_when_translation_recovers():
+    """翻译出过错、后来又好了：要通知界面把报错撤掉。"""
+    class Flaky(FakeLLM):
+        def handler(self, request):
+            self.status = 500 if len(self.requests) == 0 else 200
+            return super().handler(request)
+
+    llm = Flaky()
+    emitted, statuses, _ = run_pipeline(
+        [("comment", "A", "where do you ship"), 0.8, ("comment", "B", "nice one here")], llm=llm, expect=2
+    )
+    assert [e["translated"] for e in emitted] == [False, True]
+    kinds = [s for s, _ in statuses]
+    assert kinds.index("warning") < kinds.index("translating")
+
+
+def test_tiktok_source_gives_up_waiting_and_says_why(monkeypatch):
+    """连接一直没回应时不能无限转圈，要明确提示并重试。"""
+    import TikTokLive
+
+    class HangingClient:
+        def __init__(self, unique_id):
+            pass
+
+        def add_listener(self, *args):
+            pass
+
+        async def start(self):
+            await asyncio.sleep(60)
+
+        async def disconnect(self):
+            pass
+
+    monkeypatch.setattr(TikTokLive, "TikTokLiveClient", HangingClient)
+    monkeypatch.setattr(comments, "CONNECT_TIMEOUT", 0.3)
+    statuses = []
+    source = comments.TikTokSource("someone")
+
+    async def go():
+        task = asyncio.create_task(source.run(lambda *a: None, lambda s, m: statuses.append((s, m))))
+        for _ in range(200):
+            if any("连接超时" in m for _, m in statuses):
+                break
+            await asyncio.sleep(0.02)
+        source.stop()
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(go())
+    assert statuses[0][0] == "connecting"
+    assert any(s == "reconnecting" and "连接超时" in m and "代理" in m for s, m in statuses)
+    assert statuses[-1] == ("stopped", "弹幕已停止")
+
+
+def test_tiktok_source_shows_error_detail(monkeypatch):
+    import TikTokLive
+
+    class BrokenClient(object):
+        def __init__(self, unique_id):
+            pass
+
+        def add_listener(self, *args):
+            pass
+
+        async def start(self):
+            raise RuntimeError("sign server said no\nsecond line")
+
+        async def disconnect(self):
+            pass
+
+    monkeypatch.setattr(TikTokLive, "TikTokLiveClient", BrokenClient)
+    statuses = []
+    source = comments.TikTokSource("someone")
+
+    async def go():
+        task = asyncio.create_task(source.run(lambda *a: None, lambda s, m: statuses.append((s, m))))
+        for _ in range(100):
+            if len(statuses) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        source.stop()
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(go())
+    assert "RuntimeError：sign server said no" in statuses[1][1] and "second line" not in statuses[1][1]
