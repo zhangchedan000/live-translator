@@ -142,6 +142,17 @@ QTextEdit, QTextBrowser {{
     selection-background-color: {ACCENT}; selection-color: white; font-size: 12pt;
 }}
 
+QLabel#readAloud {{
+    background: {BG}; border: 1px dashed {BORDER}; border-radius: 8px; padding: 10px 12px; font-size: 12pt;
+}}
+QListWidget#pending {{
+    background: {QUESTION_BG}; border: 1px solid #6b5416; border-radius: 8px; padding: 4px; color: {QUESTION_TEXT};
+    font-size: 11pt;
+}}
+QListWidget#pending::item {{ padding: 5px 6px; border-radius: 5px; }}
+QListWidget#pending::item:hover {{ background: #55481a; }}
+QListWidget#pending::item:selected {{ background: #55481a; color: {QUESTION_TEXT}; }}
+
 QTableWidget {{
     background: {BG}; border: 1px solid {BORDER}; border-radius: 8px; gridline-color: {BORDER};
     selection-background-color: #2a3c6b; selection-color: {TEXT}; alternate-background-color: #161922;
@@ -170,6 +181,8 @@ QCheckBox::indicator {{ width: 16px; height: 16px; border-radius: 4px; border: 2
 QCheckBox::indicator:hover {{ border-color: {ACCENT}; }}
 QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url("{check}"); }}
 
+QScrollArea {{ background: transparent; border: none; }}
+QWidget#scrollPage {{ background: {BG}; }}
 QSplitter::handle {{ background: transparent; }}
 QSplitter::handle:horizontal {{ width: 10px; }}
 QSplitter::handle:vertical {{ height: 10px; }}

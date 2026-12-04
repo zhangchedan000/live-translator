@@ -14,12 +14,14 @@ from __future__ import annotations
 import collections
 import html
 import os
+import threading
 import time
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -29,11 +31,13 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMainWindow,
     QMessageBox,
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSlider,
     QSplitter,
     QTableWidget,
@@ -45,8 +49,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_TITLE, VERSION, audio, config, theme
-from .engine import CommentEngine, Engine
+from . import APP_TITLE, VERSION, audio, config, hotkeys, protocol, theme, voice_enroll
+from .engine import CommentEngine, Engine, Preview, Recorder
 
 MODELS = [
     "qwen3.8-livetranslate-flash-realtime",
@@ -99,6 +103,29 @@ def field(label_text: str, widget: QWidget) -> QVBoxLayout:
     return box
 
 
+def scrollable(page: QWidget) -> QScrollArea:
+    """内容比窗口高时可以滚动，窗口缩小也不会把控件挤没。"""
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    page.setObjectName("scrollPage")
+    area.setWidget(page)
+    return area
+
+
+def clock(seconds: float) -> str:
+    total = int(seconds)
+    return f"{total // 3600:02d}:{total % 3600 // 60:02d}:{total % 60:02d}"
+
+
+class _Enroller(QObject):
+    """创建音色要联网，放到后台线程做，结果用信号送回界面。"""
+
+    done = Signal(str)
+    failed = Signal(str)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -112,6 +139,18 @@ class MainWindow(QMainWindow):
         self.engine.text.connect(self._on_text)
         self.engine.level.connect(self._on_level)
         self.engine.notice.connect(self._on_notice)
+        self.engine.usage.connect(self._on_usage)
+        self.recorder = Recorder(voice_enroll.MAX_SECONDS, self)
+        self.recorder.progress.connect(self._on_record_progress)
+        self.recorder.level.connect(self._on_record_level)
+        self.recorder.finished.connect(self._on_record_finished)
+        self.recorder.failed.connect(self._on_record_failed)
+        self.preview = Preview()
+        self._enroller = _Enroller(self)
+        self._enroller.done.connect(self._on_voice_created)
+        self._enroller.failed.connect(self._on_voice_failed)
+        self._recording = None  # (单声道数组, 采样率)
+        self._usage = (0.0, 0.0)
         self.comment_engine = CommentEngine(self)
         self.comment_engine.status.connect(self._on_comment_status)
         self.comment_engine.item.connect(self._on_comment_item)
@@ -134,8 +173,8 @@ class MainWindow(QMainWindow):
         self.tabs.setDocumentMode(True)
         self.tabs.addTab(self._build_live_tab(), "直播")
         self.tabs.addTab(self._build_glossary_tab(), "术语表")
-        self.tabs.addTab(self._build_voice_tab(), "音色")
-        self.tabs.addTab(self._build_settings_tab(), "设置")
+        self.tabs.addTab(scrollable(self._build_voice_tab()), "音色")
+        self.tabs.addTab(scrollable(self._build_settings_tab()), "设置")
         outer.addWidget(self.tabs, 1)
         self.setCentralWidget(root)
 
@@ -145,7 +184,11 @@ class MainWindow(QMainWindow):
         self._clock = QTimer(self)
         self._clock.timeout.connect(self._tick)
         self._clock.start(1000)
-        QShortcut(QKeySequence("F9"), self, activated=self.passthrough_btn.toggle)
+        # 快捷键：优先注册成全局的（切到 OBS 时也有效），注册不了就退回到只在本窗口内有效
+        self._shortcut = QShortcut(QKeySequence(), self, activated=self.passthrough_btn.toggle)
+        self.hotkey = hotkeys.GlobalHotkey(QApplication.instance(), self.passthrough_btn.toggle)
+        self._apply_hotkey()
+        self._update_usage()
 
         self._refresh_devices(rescan=False)
         self._set_state("idle", "未开始")
@@ -211,7 +254,7 @@ class MainWindow(QMainWindow):
         self.start_btn.setMinimumWidth(220)
         self.start_btn.setCursor(Qt.PointingHandCursor)
         self.start_btn.clicked.connect(self._toggle_run)
-        self.passthrough_btn = QPushButton("原声直通  F9")
+        self.passthrough_btn = QPushButton("原声直通")
         self.passthrough_btn.setObjectName("toggle")
         self.passthrough_btn.setCheckable(True)
         self.passthrough_btn.setCursor(Qt.PointingHandCursor)
@@ -238,8 +281,10 @@ class MainWindow(QMainWindow):
         self.level_bar.setTextVisible(False)
         level_row.addWidget(level_caption)
         level_row.addWidget(self.level_bar, 1)
+        self.usage_label = muted("")
         status_box.addLayout(status_row)
         status_box.addLayout(level_row)
+        status_box.addWidget(self.usage_label)
 
         row.addWidget(self.start_btn)
         row.addWidget(self.passthrough_btn)
@@ -319,6 +364,28 @@ class MainWindow(QMainWindow):
 
         self.comment_status = muted("未连接。可以在开播前先点连接，开播后会自动连上。")
         layout.addWidget(self.comment_status)
+
+        self.pending_box = QWidget()
+        pending_layout = QVBoxLayout(self.pending_box)
+        pending_layout.setContentsMargins(0, 0, 0, 0)
+        pending_layout.setSpacing(4)
+        pending_head = QHBoxLayout()
+        self.pending_title = QLabel("")
+        self.pending_title.setObjectName("cardTitle")
+        pending_clear = QPushButton("全部划掉")
+        pending_clear.clicked.connect(self._clear_pending)
+        pending_head.addWidget(self.pending_title, 1)
+        pending_head.addWidget(pending_clear)
+        self.pending_list = QListWidget()
+        self.pending_list.setObjectName("pending")
+        self.pending_list.setWordWrap(True)
+        self.pending_list.setCursor(Qt.PointingHandCursor)
+        self.pending_list.setToolTip("回复完点一下，这条就划掉")
+        self.pending_list.itemClicked.connect(self._answer_pending)
+        pending_layout.addLayout(pending_head)
+        pending_layout.addWidget(self.pending_list)
+        self.pending_box.hide()
+        layout.addWidget(self.pending_box)
 
         self.comment_view = QTextBrowser()
         self.comment_view.setOpenLinks(False)
@@ -437,10 +504,41 @@ class MainWindow(QMainWindow):
             self.voice_clone,
             "每次开始翻译时，模型用你开头说的话提取音色，之后的英文都用这个音色。开始后先在安静的环境里正常说几句，效果更稳定。",
         ))
+        saved_extra = QWidget()
+        saved_layout = QVBoxLayout(saved_extra)
+        saved_layout.setContentsMargins(0, 0, 0, 0)
+        saved_layout.setSpacing(8)
+        record_row = QHBoxLayout()
+        self.record_btn = QPushButton("● 录一段声音")
+        self.record_btn.setObjectName("accent")
+        self.record_btn.clicked.connect(self._toggle_record)
+        self.preview_btn = QPushButton("▶ 试听")
+        self.preview_btn.setEnabled(False)
+        self.preview_btn.clicked.connect(self._preview_recording)
+        self.create_voice_btn = QPushButton("用这段录音创建音色")
+        self.create_voice_btn.setEnabled(False)
+        self.create_voice_btn.clicked.connect(self._create_voice)
+        self.record_level = QProgressBar()
+        self.record_level.setRange(0, 100)
+        self.record_level.setTextVisible(False)
+        record_row.addWidget(self.record_btn)
+        record_row.addWidget(self.preview_btn)
+        record_row.addWidget(self.create_voice_btn)
+        record_row.addWidget(self.record_level, 1)
+        self.record_status = muted(
+            f"在安静的环境里点「录一段声音」，用平时直播的语气朗读下面这段话（10 到 20 秒，最长 {voice_enroll.MAX_SECONDS:.0f} 秒自动停）："
+        )
+        read_aloud = QLabel(voice_enroll.READ_ALOUD)
+        read_aloud.setWordWrap(True)
+        read_aloud.setObjectName("readAloud")
+        saved_layout.addLayout(record_row)
+        saved_layout.addWidget(self.record_status)
+        saved_layout.addWidget(read_aloud)
+        saved_layout.addLayout(field("音色 ID（创建成功后会自动填好，也可以手动粘贴）", self.voice_id_edit))
         root.addWidget(option(
             self.voice_saved,
-            "先在阿里云百炼用一段干净的录音创建音色，把得到的音色 ID 填到下面。每场直播的声音完全一致，不受现场噪音影响。",
-            self.voice_id_edit,
+            "用一段干净的录音创建固定音色。每场直播的声音完全一致，不受现场噪音影响。创建一次约 0.01 元。",
+            saved_extra,
         ))
         root.addWidget(option(
             self.voice_preset,
@@ -534,6 +632,38 @@ class MainWindow(QMainWindow):
         layout.addWidget(muted("只有弹幕经常提示“限流”时才需要申请填写。"))
         root.addWidget(frame)
 
+        frame, layout = make_card("快捷键")
+        self.hotkey_box = QComboBox()
+        self.hotkey_box.addItems(hotkeys.KEYS)
+        self.hotkey_box.setCurrentText(self.cfg["passthrough_hotkey"] if self.cfg["passthrough_hotkey"] in hotkeys.KEYS else "F9")
+        self.hotkey_box.currentTextChanged.connect(self._apply_hotkey)
+        self.hotkey_box.currentTextChanged.connect(self._changed)
+        self.hotkey_status = muted("")
+        hotkey_row = QHBoxLayout()
+        hotkey_row.addLayout(field("原声直通的快捷键", self.hotkey_box))
+        hotkey_row.addWidget(self.hotkey_status, 1, Qt.AlignBottom)
+        layout.addLayout(hotkey_row)
+        root.addWidget(frame)
+
+        frame, layout = make_card("费用估算与创建音色（一般不用改）")
+        advanced = QGridLayout()
+        advanced.setHorizontalSpacing(12)
+        self.price_in_edit = QLineEdit("" if not self.cfg["price_in"] else f"{self.cfg['price_in']:g}")
+        self.price_in_edit.setPlaceholderText("自动")
+        self.price_out_edit = QLineEdit("" if not self.cfg["price_out"] else f"{self.cfg['price_out']:g}")
+        self.price_out_edit.setPlaceholderText("自动")
+        self.voice_target_edit = QLineEdit(self.cfg["voice_target_model"])
+        self.voice_target_edit.setPlaceholderText("留空 = 和语音翻译模型相同")
+        advanced.addLayout(field("输入音频单价（元 / 百万 token）", self.price_in_edit), 0, 0)
+        advanced.addLayout(field("输出音频单价（元 / 百万 token）", self.price_out_edit), 0, 1)
+        advanced.addLayout(field("音色适用模型", self.voice_target_edit), 0, 2)
+        layout.addLayout(advanced)
+        self.price_hint = muted("")
+        layout.addWidget(self.price_hint)
+        root.addWidget(frame)
+        for edit in (self.price_in_edit, self.price_out_edit, self.voice_target_edit):
+            edit.textChanged.connect(self._changed)
+
         frame, layout = make_card("文件")
         row = QHBoxLayout()
         log_btn = QPushButton("打开日志文件夹")
@@ -584,7 +714,19 @@ class MainWindow(QMainWindow):
         cfg["tiktok_username"] = self.username_edit.text().strip().lstrip("@")
         cfg["text_model"] = self.text_model_edit.text().strip() or "qwen3.5-flash"
         cfg["euler_api_key"] = self.euler_edit.text().strip()
+        cfg["passthrough_hotkey"] = self.hotkey_box.currentText()
+        cfg["voice_target_model"] = self.voice_target_edit.text().strip()
+        cfg["price_in"] = self._number(self.price_in_edit.text())
+        cfg["price_out"] = self._number(self.price_out_edit.text())
         return cfg
+
+    @staticmethod
+    def _number(text: str) -> float:
+        try:
+            value = float(text.strip().replace("，", ".").replace(",", "."))
+        except ValueError:
+            return 0.0
+        return value if value > 0 else 0.0
 
     def _autosave(self) -> None:
         self._save_timer.stop()
@@ -595,6 +737,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.saved_label.setText(f"保存失败：{exc}")
         self._update_glossary_count()
+        self._update_usage()  # 单价或地域改了，费用估算马上跟着变
         # 弹幕翻译：不用断开，直接换用新设置
         if self.comment_engine.is_running():
             self.comment_engine.update_cfg(cfg)
@@ -703,7 +846,130 @@ class MainWindow(QMainWindow):
 
     def _on_passthrough(self, on: bool) -> None:
         self.engine.set_passthrough(on)
-        self.passthrough_btn.setText("原声直通中 · 按 F9 恢复" if on else "原声直通  F9")
+        self._update_passthrough_text()
+
+    def _update_passthrough_text(self) -> None:
+        key = self.hotkey_box.currentText()
+        on = self.passthrough_btn.isChecked()
+        self.passthrough_btn.setText(f"原声直通中 · 按 {key} 恢复" if on else f"原声直通  {key}")
+
+    def _apply_hotkey(self, *args) -> None:
+        """换快捷键立即生效：先试全局注册，不行就退回窗口内快捷键。"""
+        key = self.hotkey_box.currentText()
+        if self.hotkey.set_key(key):
+            self._shortcut.setKey(QKeySequence())
+            self.hotkey_status.setText(f"全局有效：切到 OBS 或其他窗口时按 {key} 也能切换。")
+        else:
+            self._shortcut.setKey(QKeySequence(key))
+            reason = "这个键被其他程序占用了，" if hotkeys.SUPPORTED else ""
+            self.hotkey_status.setText(f"{reason}目前只在本软件窗口处于最前面时按 {key} 才有效。可以换一个键试试。")
+        self._update_passthrough_text()
+
+    # ------------------------------------------------------------------ 用量
+    def _on_usage(self, sent: float, received: float) -> None:
+        self._usage = (sent, received)
+        self._update_usage()
+
+    def _update_usage(self) -> None:
+        sent, received = self._usage
+        price_in, price_out = protocol.prices(self.cfg)
+        self.price_hint.setText(
+            f"当前按 输入 {price_in:g} 元、输出 {price_out:g} 元 / 百万 token 估算。留空时按所选地域的 qwen3.5 公开价格自动取值，"
+            "用其他模型时请填实际单价。估算只是参考，以阿里云账单为准。"
+        )
+        if sent <= 0 and received <= 0:
+            self.usage_label.setText("")
+            return
+        cost = protocol.estimate_cost(self.cfg, sent, received)
+        self.usage_label.setText(
+            f"本场：已发送语音 {clock(sent)} · 译音 {clock(received)} · 估算费用 ¥{cost:.2f}（静音不计费，实际通常更低）"
+        )
+
+    # ------------------------------------------------------------------ 创建音色
+    def _set_record_status(self, text: str, state: str = "idle") -> None:
+        self.record_status.setStyleSheet(f"color:{theme.STATE_COLORS.get(state, theme.MUTED)};")
+        self.record_status.setText(text)
+
+    def _toggle_record(self) -> None:
+        if self.recorder.is_recording():
+            self.recorder.stop()
+            return
+        if self.engine.is_running():
+            self._set_record_status("请先停止翻译，再录音。", "warning")
+            return
+        self.preview.stop()
+        self._recording = None
+        self.preview_btn.setEnabled(False)
+        self.create_voice_btn.setEnabled(False)
+        self.record_btn.setText("■ 停止录音")
+        self._set_record_status("正在录音… 请朗读下面这段话", "live")
+        self.recorder.start(self.input_box.currentData() or "")
+
+    def _on_record_progress(self, seconds: float) -> None:
+        if self.recorder.is_recording():
+            self._set_record_status(f"正在录音 {seconds:.0f} / {voice_enroll.MAX_SECONDS:.0f} 秒… 请朗读下面这段话", "live")
+
+    def _on_record_level(self, rms: float) -> None:
+        self.record_level.setValue(max(0, min(100, int(rms * 400))))
+
+    def _on_record_failed(self, message: str) -> None:
+        self.record_btn.setText("● 录一段声音")
+        self._set_record_status(message, "fatal")
+
+    def _on_record_finished(self, mono, rate: int) -> None:
+        self.record_btn.setText("● 重新录")
+        self._recording = (mono, rate)
+        self.preview_btn.setEnabled(mono.size > 0)
+        problem = voice_enroll.check_recording(mono, rate)
+        if problem:
+            self.create_voice_btn.setEnabled(False)
+            self._set_record_status(problem, "fatal")
+            return
+        self.create_voice_btn.setEnabled(True)
+        seconds = mono.size / float(rate)
+        self._set_record_status(f"录好了，共 {seconds:.1f} 秒。可以先点「试听」，满意后点「用这段录音创建音色」。", "live")
+
+    def _preview_recording(self) -> None:
+        if not self._recording:
+            return
+        mono, rate = self._recording
+        try:
+            self.preview.play(mono, rate, self.monitor_box.currentData() or "")
+        except audio.AudioError as exc:
+            self._set_record_status(str(exc), "fatal")
+
+    def _create_voice(self) -> None:
+        if not self._recording:
+            return
+        self._autosave()
+        mono, rate = self._recording
+        cfg = dict(self.cfg)
+        wav = voice_enroll.build_wav(mono, rate)
+        self.create_voice_btn.setEnabled(False)
+        self.record_btn.setEnabled(False)
+        self._set_record_status("正在上传并创建音色，大约需要十几秒…", "connecting")
+
+        def work() -> None:
+            try:
+                self._enroller.done.emit(voice_enroll.create_voice(cfg, wav))
+            except voice_enroll.EnrollError as exc:
+                self._enroller.failed.emit(str(exc))
+            except Exception as exc:
+                self._enroller.failed.emit(f"创建音色时出现意外错误：{type(exc).__name__}: {exc}")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_voice_created(self, voice: str) -> None:
+        self.record_btn.setEnabled(True)
+        self.voice_id_edit.setText(voice)
+        self.voice_saved.setChecked(True)
+        self._set_record_status(f"音色创建成功，已填好并选中：{voice}", "live")
+        self._autosave()
+
+    def _on_voice_failed(self, message: str) -> None:
+        self.record_btn.setEnabled(True)
+        self.create_voice_btn.setEnabled(self._recording is not None)
+        self._set_record_status(message, "fatal")
 
     def _set_state(self, state: str, message: str) -> None:
         self._state = state
@@ -808,8 +1074,33 @@ class MainWindow(QMainWindow):
             self._start_comments()
             self._update_banner()
 
+    def _add_pending(self, item: dict) -> None:
+        who = f"{item['name_zh']} ({item['name']})" if item["name_zh"] else (item["name"] or "观众")
+        text = item["text_zh"] if item["translated"] and item["text_zh"] else item["text"]
+        self.pending_list.addItem(f"{who}：{text}")  # 列表项是纯文本，不会被当成 HTML
+        while self.pending_list.count() > 50:
+            self.pending_list.takeItem(0)
+        self.pending_list.scrollToBottom()
+        self._update_pending()
+
+    def _answer_pending(self, item) -> None:
+        self.pending_list.takeItem(self.pending_list.row(item))
+        self._update_pending()
+
+    def _clear_pending(self) -> None:
+        self.pending_list.clear()
+        self._update_pending()
+
+    def _update_pending(self) -> None:
+        count = self.pending_list.count()
+        self.pending_title.setText(f"待回复的提问（{count}）· 回复完点一下划掉")
+        self.pending_list.setFixedHeight(min(max(count, 1), 4) * 34 + 12)  # 最多露出 4 条，多了可以滚动
+        self.pending_box.setVisible(count > 0)
+
     def _on_comment_item(self, item: dict) -> None:
         self._comments.append(item)
+        if item["kind"] == "comment" and item["question"]:
+            self._add_pending(item)
         if self.only_questions.isChecked() and not (item["kind"] == "comment" and item["question"]):
             return
         bar = self.comment_view.verticalScrollBar()
@@ -861,6 +1152,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._autosave()
+        self.hotkey.close()
+        self.preview.stop()
+        if self.recorder.is_recording():
+            self.recorder.stop()
         if self.engine.is_running():
             self.engine.stop()
         if self.comment_engine.is_running():

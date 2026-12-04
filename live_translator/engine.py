@@ -20,6 +20,8 @@ class Engine(QObject):
     text = Signal(str, str, bool)
     level = Signal(float)
     notice = Signal(str)
+    # (已发送的语音秒数, 已收到的译音秒数)，大约每秒更新一次
+    usage = Signal(float, float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -29,6 +31,7 @@ class Engine(QObject):
         self._partials: dict[tuple[str, str], str] = {}
         self._players: list = []
         self._gain = 1.0
+        self._received_samples = 0
         self._log = None
 
     # ---- 界面调用 ----
@@ -105,12 +108,16 @@ class Engine(QObject):
             client = TranslatorClient(cfg, self._on_event_factory(), self._on_status)
             self._client = client
             self._open_log()
+            self._received_samples = 0
+            self.usage.emit(0.0, 0.0)
             meter = {"n": 0}
 
             def on_audio(mono: np.ndarray) -> None:
                 meter["n"] += 1
                 if meter["n"] % 3 == 0:
                     self.level.emit(float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0)
+                if meter["n"] % 50 == 0:
+                    self.usage.emit(client.sent_bytes / 32000.0, self._received_samples / float(protocol.OUTPUT_RATE))
                 if self._passthrough:
                     for player, _, direct in self._players:
                         player.push(direct.process(mono))
@@ -145,6 +152,7 @@ class Engine(QObject):
                 if self._passthrough:
                     return
                 pcm = np.frombuffer(args[0][: len(args[0]) // 2 * 2], dtype="<i2").astype(np.float32) / 32768.0
+                self._received_samples += pcm.size
                 gain = self._gain
                 if gain != 1.0:
                     pcm = np.clip(pcm * gain, -1.0, 1.0)
@@ -201,6 +209,93 @@ class Engine(QObject):
                 log.close()
             except Exception:
                 pass
+
+
+class Recorder(QObject):
+    """录一小段麦克风声音，用来创建音色。录满上限会自动停。"""
+
+    level = Signal(float)
+    progress = Signal(float)  # 已录秒数
+    finished = Signal(object, int)  # (单声道 float32 数组, 采样率)
+    failed = Signal(str)
+
+    def __init__(self, max_seconds: float, parent=None):
+        super().__init__(parent)
+        self.max_seconds = max_seconds
+        self._capture = None
+        self._chunks: list[np.ndarray] = []
+        self._samples = 0
+        self._rate = 0
+        self._lock = threading.Lock()
+        self._done = True
+
+    def is_recording(self) -> bool:
+        return not self._done
+
+    def start(self, device_name: str) -> None:
+        if self.is_recording():
+            return
+        inputs, _ = audio.list_devices()
+        mic = audio.find_device(inputs, device_name)
+        if mic is None:
+            self.failed.emit("找不到麦克风。请到「直播」页点「刷新设备」重新选择。")
+            return
+        self._chunks, self._samples, self._rate, self._done = [], 0, mic["rate"], False
+        try:
+            self._capture = audio.Capture(mic, self._on_audio)
+        except audio.AudioError as exc:
+            self._done = True
+            self.failed.emit(str(exc))
+
+    def _on_audio(self, mono: np.ndarray) -> None:
+        with self._lock:
+            if self._done:
+                return
+            self._chunks.append(mono.copy())
+            self._samples += mono.size
+            seconds = self._samples / float(self._rate)
+        self.level.emit(float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0)
+        self.progress.emit(seconds)
+        if seconds >= self.max_seconds:
+            # 不能在声卡的回调线程里关闭声卡自己，交给另一个线程去停
+            threading.Thread(target=self.stop, daemon=True).start()
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._done:
+                return
+            self._done = True
+            chunks, rate = self._chunks, self._rate
+            self._chunks = []
+        capture, self._capture = self._capture, None
+        if capture is not None:
+            capture.close()
+        mono = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+        self.level.emit(0.0)
+        self.finished.emit(mono[: int(rate * self.max_seconds)], rate)
+
+
+class Preview:
+    """把一段录音放出来听一听。"""
+
+    def __init__(self):
+        self._player = None
+
+    def play(self, mono: np.ndarray, rate: int, device_name: str) -> float:
+        """开始播放，返回时长（秒）。找不到设备或打不开时抛 AudioError。"""
+        self.stop()
+        _, outputs = audio.list_devices()
+        device = audio.find_device(outputs, device_name) or audio.find_device(outputs, "")
+        if device is None:
+            raise audio.AudioError("找不到可以播放声音的设备。")
+        self._player = audio.Player(device)
+        self._player.push(audio.Resampler(rate, self._player.rate).process(mono))
+        return mono.size / float(rate)
+
+    def stop(self) -> None:
+        player, self._player = self._player, None
+        if player is not None:
+            player.close()
 
 
 class CommentEngine(QObject):

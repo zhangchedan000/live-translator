@@ -38,6 +38,7 @@ class TranslatorClient:
         self._end: asyncio.Event | None = None
         self._live = False
         self._backoff = 1.0
+        self.sent_bytes = 0  # 实际发给服务器的音频字节数（16kHz 16 位，每秒 32000 字节）
 
     # ---- 供其他线程调用 ----
     def feed(self, pcm16: bytes) -> None:
@@ -256,6 +257,7 @@ class TranslatorClient:
                 chunk = bytes(pending[: protocol.CHUNK_BYTES])
                 del pending[: protocol.CHUNK_BYTES]
                 await ws.send(protocol.audio_append(chunk))
+                self.sent_bytes += len(chunk)
 
     async def _receiver(self, ws) -> None:
         async for raw in ws:

@@ -19,6 +19,31 @@ OUTPUT_RATE = 24000  # 模型返回：24kHz 单声道 16 位 PCM
 CHUNK_BYTES = INPUT_RATE * 2 // 10  # 每 100 毫秒发一包
 
 
+# 费用估算用：官方计费规则是输入音频每秒 7 个 token，输出音频每秒 12.5 个 token。
+# 单价是 qwen3.5 实时翻译模型的公开价格（元 / 百万 token），其他模型请在「设置」里改成实际单价。
+TOKENS_PER_SECOND_IN = 7.0
+TOKENS_PER_SECOND_OUT = 12.5
+DEFAULT_PRICES = {"beijing": (40.0, 160.0), "singapore": (56.2, 224.8)}
+
+
+def prices(cfg: dict) -> tuple[float, float]:
+    auto_in, auto_out = DEFAULT_PRICES.get(cfg.get("region", ""), DEFAULT_PRICES["singapore"])
+    price_in = float(cfg.get("price_in") or 0.0)
+    price_out = float(cfg.get("price_out") or 0.0)
+    return (price_in if price_in > 0 else auto_in, price_out if price_out > 0 else auto_out)
+
+
+def estimate_cost(cfg: dict, sent_seconds: float, received_seconds: float) -> float:
+    """按"发出去的语音时长 + 收到的译音时长"估算费用（元）。
+
+    服务器不对静音计费，而这里把发出去的声音全算上了，所以实际费用通常更低。
+    """
+    price_in, price_out = prices(cfg)
+    tokens_in = max(0.0, sent_seconds) * TOKENS_PER_SECOND_IN
+    tokens_out = max(0.0, received_seconds) * TOKENS_PER_SECOND_OUT
+    return (tokens_in * price_in + tokens_out * price_out) / 1_000_000.0
+
+
 class ConfigError(ValueError):
     """设置没填全。消息是给用户看的中文。"""
 

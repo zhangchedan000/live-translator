@@ -33,6 +33,12 @@ DEFAULTS: dict = {
     "text_model": "qwen3.5-flash",
     "euler_api_key": "",  # 可选：EulerStream 的 Key，用来提高弹幕连接的额度
     "text_endpoint_override": "",  # 一般留空
+    # 快捷键、创建音色、费用估算
+    "passthrough_hotkey": "F9",
+    "voice_target_model": "",  # 创建音色时的"适用模型"，留空 = 用语音翻译模型
+    "voice_endpoint_override": "",  # 一般留空
+    "price_in": 0.0,  # 元 / 百万 token，0 = 按地域自动
+    "price_out": 0.0,
 }
 
 
@@ -57,8 +63,13 @@ def load(path: Path | None = None) -> dict:
         data = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             for key in DEFAULTS:
-                if key in data and isinstance(data[key], type(DEFAULTS[key])):
-                    cfg[key] = data[key]
+                if key not in data:
+                    continue
+                value, default = data[key], DEFAULTS[key]
+                if isinstance(default, float) and isinstance(value, (int, float)) and not isinstance(value, bool):
+                    cfg[key] = float(value)
+                elif isinstance(value, type(default)):
+                    cfg[key] = value
     except FileNotFoundError:
         pass
     except Exception:
