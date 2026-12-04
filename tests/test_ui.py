@@ -336,3 +336,77 @@ def test_translation_status_line_explains_why_nothing_is_translated(window):
     assert "API Key 无效" in w.translate_status.text()
     w._on_comment_status("translating", "翻译已恢复正常")
     assert "翻译已开启" in w.translate_status.text()
+
+
+# ---------------------------------------------------------------- 窗口大小、位置、分隔条
+def test_window_size_and_dividers_are_remembered(window, tmp_path):
+    from live_translator.ui import MainWindow
+
+    app = QApplication.instance()
+    w = window
+    w.tabs.setCurrentIndex(0)
+    w.resize(w.width(), 707)
+    import time as _time
+    for _ in range(100):
+        app.processEvents()
+        if w._splits_applied:
+            break
+        _time.sleep(0.01)
+    assert w._splits_applied and w._save_timer.isActive()  # 改窗口大小会触发自动保存
+    total = sum(w.main_splitter.sizes())
+    w.main_splitter.setSizes([total * 3 // 4, total - total * 3 // 4])
+    sub_total = sum(w.subtitle_splitter.sizes())
+    w.subtitle_splitter.setSizes([sub_total // 4, sub_total - sub_total // 4])
+    app.processEvents()
+    main_before, sub_before = w.main_splitter.sizes(), w.subtitle_splitter.sizes()
+    assert main_before[0] > main_before[1] + 100  # 左边明显更宽，和默认（右边略宽）不同
+
+    # 切到别的页再关：这时分隔条读出来是 0，不能把刚才记住的位置冲掉
+    w.tabs.setCurrentIndex(3)
+    app.processEvents()
+    w.close()
+    stored = saved(tmp_path)
+    assert stored["window_geometry"] and stored["split_main"] == main_before and stored["split_subtitles"] == sub_before
+
+    again = MainWindow()
+    again.show()
+    again.tabs.setCurrentIndex(0)
+    import time as _time
+    for _ in range(100):  # 分隔条要等页面排好版才恢复
+        app.processEvents()
+        if again._splits_applied:
+            break
+        _time.sleep(0.01)
+    app.processEvents()
+    assert again._splits_applied
+    assert again.height() == 707  # 宽度在测试用的小屏幕上会被限制，所以只核对高度
+    left, right = again.main_splitter.sizes()
+    top, bottom = again.subtitle_splitter.sizes()
+    assert abs(left - main_before[0]) <= 6 and abs(top - sub_before[0]) <= 6  # 还是我调好的位置，不是默认的
+    assert left > right + 100
+    again.close()
+
+
+def test_broken_window_settings_do_not_stop_startup(tmp_path, monkeypatch, window):
+    from live_translator.ui import MainWindow
+
+    cfg = dict(config.DEFAULTS, window_geometry="这不是合法的数据!!", split_main=[0, -5, "x"], split_subtitles=[1])
+    config.save(cfg, tmp_path / "config.json")
+    again = MainWindow()
+    again.show()
+    again.tabs.setCurrentIndex(0)
+    QApplication.instance().processEvents()
+    assert again.width() >= 980 and all(size > 0 for size in again.main_splitter.sizes())
+    again.close()
+
+
+def test_quick_service_chooser_stays_in_sync_with_settings(window, tmp_path):
+    w = window
+    assert w.quick_provider_box.currentData() == "aliyun"
+    w.quick_provider_box.setCurrentIndex(w.quick_provider_box.findData("google_free"))
+    w.quick_provider_box.activated.emit(w.quick_provider_box.currentIndex())  # 用户在弹幕区亲手选的
+    assert w.provider_box.currentData() == "google_free"
+    assert saved(tmp_path)["comment_provider"] == "google_free"
+    assert "谷歌翻译" in w.translate_status.text()
+    w.provider_box.setCurrentIndex(w.provider_box.findData("tencent"))  # 在设置页改，弹幕区跟着变
+    assert w.quick_provider_box.currentData() == "tencent"

@@ -361,3 +361,27 @@ def test_tiktok_source_shows_error_detail(monkeypatch):
 
     asyncio.run(go())
     assert "RuntimeError：sign server said no" in statuses[1][1] and "second line" not in statuses[1][1]
+
+
+def test_replayed_messages_are_dropped():
+    """TikTok 连接时会把最近的消息重发一遍（截图里同样六条评论出现了两次），要挡掉。"""
+    class Common:
+        def __init__(self, msg_id):
+            self.msg_id = msg_id
+
+    class Event:
+        def __init__(self, msg_id=None):
+            self.common = Common(msg_id) if msg_id is not None else None
+
+    source = comments.TikTokSource("someone")
+    first = [source.is_duplicate(Event(i), "comment", "A", "hi") for i in (101, 102, 103)]
+    replay = [source.is_duplicate(Event(i), "comment", "A", "hi") for i in (101, 102, 103)]
+    assert first == [False, False, False] and replay == [True, True, True]
+    assert source.is_duplicate(Event(104), "comment", "A", "hi") is False  # 同一个人真的又发了一遍同样的话：编号不同，保留
+
+    # 没有编号的消息：短时间内完全相同才算重复
+    assert source.is_duplicate(Event(), "comment", "B", "nice") is False
+    assert source.is_duplicate(Event(), "comment", "B", "nice") is True
+    assert source.is_duplicate(Event(), "comment", "B", "nice!") is False
+    assert source.is_duplicate(Event(), "comment", "C", "nice") is False
+    assert source.is_duplicate(Event(0), "gift", "B", "Rose x1") is False  # 编号是 0 等于没有编号

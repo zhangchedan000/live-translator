@@ -526,32 +526,90 @@ class BaiduTranslator(_MachineTranslator):
 
 
 class GoogleFreeTranslator(_MachineTranslator):
-    """谷歌翻译网页版背后的免费接口。不用 Key，但不是官方开放的接口，可能被限流或失效。"""
+    """谷歌翻译的免费接口。不用 Key，但不是官方开放的接口，可能被限流或失效。
+
+    有两个入口，一个被限流就自动换另一个；哪个能用，下次就先用哪个。
+    请求带上浏览器的 User-Agent，否则很容易被直接拒绝。
+    """
 
     provider = "google_free"
     URL = "https://translate.googleapis.com/translate_a/single"
+    URL_ALT = "https://clients5.google.com/translate_a/t"
+    HEADERS = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "*/*",
+    }
 
-    async def _one(self, query: str) -> str:
-        response = await self._send(
-            "GET", self.URL, params={"client": "gtx", "sl": "auto", "tl": "zh-CN", "dt": "t", "q": query}
-        )
+    def __init__(self, cfg: dict, http: httpx.AsyncClient | None = None, cache: Cache | None = None):
+        super().__init__(cfg, http, cache)
+        self._first = 0  # 先试哪个入口
+
+    @staticmethod
+    def _check(response: httpx.Response) -> None:
         if response.status_code == 429:
             raise TranslateError("谷歌翻译免费接口限流了，这一批先显示原文。")
         if response.status_code >= 400:
             raise TranslateError(f"谷歌翻译免费接口返回 {response.status_code}，这一批先显示原文。")
+
+    async def _one(self, query: str) -> str:
+        response = await self._send(
+            "GET", self.URL, headers=self.HEADERS,
+            params={"client": "gtx", "sl": "auto", "tl": "zh-CN", "dt": "t", "q": query},
+        )
+        self._check(response)
         try:
             segments = response.json()[0] or []
             return "".join(str(segment[0] or "") for segment in segments)
         except (ValueError, LookupError, TypeError) as exc:
             raise TranslateError("谷歌翻译免费接口返回的内容看不懂（接口可能改了）。") from exc
 
-    async def _translate_texts(self, texts: list[str]) -> list[str]:
-        lines = [text.replace("\n", " ") for text in texts]
+    async def _main(self, lines: list[str]) -> list[str]:
         joined = (await self._one("\n".join(lines))).split("\n")
         if len(joined) == len(lines):
             return joined
         # 合并翻译后行数对不上（偶尔会把两行并成一行）：改成一条一条翻
         return [await self._one(line) for line in lines]
+
+    async def _alt(self, lines: list[str]) -> list[str]:
+        params = [("client", "dict-chrome-ex"), ("sl", "auto"), ("tl", "zh-CN")] + [("q", line) for line in lines]
+        response = await self._send("GET", self.URL_ALT, headers=self.HEADERS, params=params)
+        self._check(response)
+        try:
+            data = response.json()
+            if not isinstance(data, list):
+                raise TypeError("not a list")
+            # 只翻一条时可能直接返回 ["译文", "en"]
+            if len(lines) == 1 and len(data) == 2 and all(isinstance(x, str) for x in data) and len(data[1]) <= 8:
+                return [data[0]]
+            return [str(entry[0]) if isinstance(entry, list) else str(entry) for entry in data]
+        except (ValueError, LookupError, TypeError) as exc:
+            raise TranslateError("谷歌翻译免费接口返回的内容看不懂（接口可能改了）。") from exc
+
+    async def _translate_texts(self, texts: list[str]) -> list[str]:
+        lines = [text.replace("\n", " ") for text in texts]
+        routes = [self._main, self._alt]
+        errors: list[TranslateError] = []
+        for offset in range(len(routes)):
+            index = (self._first + offset) % len(routes)
+            try:
+                result = await routes[index](lines)
+            except TranslateError as exc:
+                errors.append(exc)
+                continue
+            if len(result) != len(lines):
+                errors.append(TranslateError("翻译结果的条数对不上，这一批先显示原文。"))
+                continue
+            self._first = index
+            return result
+        if all("限流" in str(error) for error in errors):
+            raise TranslateError(
+                "谷歌翻译的两个免费入口都被限流了。通常是因为当前网络出口的 IP 被谷歌限制（很多人共用的代理线路容易这样），"
+                "可以换一条线路，或者改用腾讯云、免费大模型等其他翻译服务。"
+            )
+        raise errors[0]
 
 
 _TRANSLATORS = {
@@ -815,6 +873,30 @@ class TikTokSource:
         self.sign_api_key = sign_api_key.strip()
         self._stop: asyncio.Event | None = None
         self._stop_requested = False
+        self._seen_ids: collections.OrderedDict[str, None] = collections.OrderedDict()
+        self._recent: collections.OrderedDict[tuple, float] = collections.OrderedDict()
+
+    def is_duplicate(self, event, kind: str, name: str, text: str) -> bool:
+        """TikTok 在连接和重连时会把最近的消息再发一遍，这里把重复的挡掉。
+
+        优先按消息自带的编号判断；没有编号时，同一个人 3 秒内发的完全相同的内容算重复。
+        """
+        common = getattr(event, "common", None)
+        message_id = str(getattr(common, "msg_id", "") or "")
+        if message_id and message_id != "0":
+            if message_id in self._seen_ids:
+                return True
+            self._seen_ids[message_id] = None
+            while len(self._seen_ids) > 5000:
+                self._seen_ids.popitem(last=False)
+            return False
+        key, now = (kind, name, text), time.monotonic()
+        last = self._recent.get(key)
+        self._recent[key] = now
+        self._recent.move_to_end(key)
+        while len(self._recent) > 500:
+            self._recent.popitem(last=False)
+        return last is not None and now - last < 3.0
 
     def stop(self) -> None:
         self._stop_requested = True
@@ -853,7 +935,9 @@ class TikTokSource:
                 on_status("live", f"已连上 @{self.username} 的直播间")
 
             async def on_comment(event) -> None:
-                on_item("comment", nickname(event), getattr(event, "comment", "") or "")
+                name, text = nickname(event), getattr(event, "comment", "") or ""
+                if not self.is_duplicate(event, "comment", name, text):
+                    on_item("comment", name, text)
 
             async def on_gift(event) -> None:
                 if getattr(event, "streaking", False):
@@ -861,10 +945,12 @@ class TikTokSource:
                 gift = getattr(event, "gift", None)
                 name = getattr(gift, "name", "") or "礼物"
                 count = getattr(event, "repeat_count", 1) or 1
-                on_item("gift", nickname(event), f"{name} x{count}")
+                if not self.is_duplicate(event, "gift", nickname(event), f"{name} x{count}"):
+                    on_item("gift", nickname(event), f"{name} x{count}")
 
             async def on_follow(event) -> None:
-                on_item("follow", nickname(event), "")
+                if not self.is_duplicate(event, "follow", nickname(event), ""):
+                    on_item("follow", nickname(event), "")
 
             async def on_end(event) -> None:
                 on_status("reconnecting", "直播已结束，等待下一次开播…")

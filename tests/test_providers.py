@@ -223,14 +223,44 @@ def test_google_free_batch_and_fallback_to_single_lines():
 
 
 def test_google_free_errors():
-    for status, word in ((429, "限流"), (503, "503")):
-        translator = comments.GoogleFreeTranslator(cfg(), http=client(lambda r, s=status: httpx.Response(s)))
-        with pytest.raises(comments.TranslateError, match=word) as info:
-            run(translator.translate([item(1, "11", "hello there")]))
-        assert info.value.fatal is False
+    translator = comments.GoogleFreeTranslator(cfg(), http=client(lambda r: httpx.Response(429)))
+    with pytest.raises(comments.TranslateError, match="两个免费入口都被限流") as info:
+        run(translator.translate([item(1, "11", "hello there")]))
+    assert info.value.fatal is False and "腾讯云" in str(info.value)  # 告诉用户原因和出路
+
+    translator = comments.GoogleFreeTranslator(cfg(), http=client(lambda r: httpx.Response(503)))
+    with pytest.raises(comments.TranslateError, match="503"):
+        run(translator.translate([item(1, "11", "hello there")]))
     translator = comments.GoogleFreeTranslator(cfg(), http=client(lambda r: httpx.Response(200, json={"oops": 1})))
     with pytest.raises(comments.TranslateError, match="看不懂"):
         run(translator.translate([item(1, "11", "hello there")]))
+
+
+def test_google_free_switches_entry_when_one_is_limited_and_remembers():
+    hits = {"main": 0, "alt": 0}
+
+    def handler(request):
+        assert "Mozilla/5.0" in request.headers["User-Agent"]  # 不带浏览器标识很容易被直接拒绝
+        if "translate.googleapis.com" in str(request.url):
+            hits["main"] += 1
+            return httpx.Response(429)
+        hits["alt"] += 1
+        assert request.url.params["client"] == "dict-chrome-ex" and request.url.params["tl"] == "zh-CN"
+        queries = request.url.params.get_list("q")
+        if len(queries) == 1:
+            return httpx.Response(200, json=[f"译:{queries[0]}", "en"])
+        return httpx.Response(200, json=[[f"译:{q}", "en"] for q in queries])
+
+    translator = comments.GoogleFreeTranslator(cfg(), http=client(handler))
+    batch = [item(1, "11", "hello there"), item(2, "22", "how much is it")]
+    run(translator.translate(batch))
+    assert [b["text_zh"] for b in batch] == ["译:hello there", "译:how much is it"]
+    assert hits == {"main": 1, "alt": 1}
+
+    single = [item(3, "33", "just one line")]
+    run(translator.translate(single))
+    assert single[0]["text_zh"] == "译:just one line"
+    assert hits == {"main": 1, "alt": 2}  # 记住了哪个入口能用，不再先去撞被限流的那个
 
 
 # ---------------------------------------------------------------- 其他大模型

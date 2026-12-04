@@ -17,7 +17,7 @@ import os
 import threading
 import time
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QByteArray, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -184,6 +184,7 @@ class MainWindow(QMainWindow):
         self._applied_session = session_signature(self.cfg)
         self._applied_euler = self.cfg["euler_api_key"]
         self._restart_comments = False
+        self._splits_applied = False
 
         root = QWidget()
         root.setObjectName("root")
@@ -201,6 +202,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(scrollable(self._build_settings_tab()), "设置")
         outer.addWidget(self.tabs, 1)
         self.setCentralWidget(root)
+        self.tabs.currentChanged.connect(lambda index: QTimer.singleShot(0, self._apply_saved_splits))
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -215,6 +217,7 @@ class MainWindow(QMainWindow):
         self._update_usage()
         self._update_translate_status()
 
+        self._restore_window()
         self._refresh_devices(rescan=False)
         self._set_state("idle", "未开始")
         self._set_pill(self.comment_pill, "弹幕", "idle", "未连接")
@@ -224,6 +227,59 @@ class MainWindow(QMainWindow):
         # 启动后悄悄查一次更新（开发版没有版本号，不查）
         if self.cfg["auto_check_update"] and updater.parse_version(VERSION):
             QTimer.singleShot(2500, lambda: self._check_update(manual=False))
+
+    # ------------------------------------------------------------------ 窗口大小和位置
+    def _restore_window(self) -> None:
+        """恢复上次关闭时的窗口大小、位置和分隔条位置。数据有问题就用默认的，不影响打开。"""
+        try:
+            geometry = self.cfg["window_geometry"]
+            if geometry:
+                self.restoreGeometry(QByteArray.fromBase64(geometry.encode("ascii")))
+            if self.cfg["window_maximized"]:
+                self.setWindowState(self.windowState() | Qt.WindowMaximized)
+        except Exception:
+            pass
+
+    def _apply_saved_splits(self, attempt: int = 0) -> None:
+        """恢复分隔条的位置。必须等「直播」页真正显示出来、排好版之后再做，否则位置会被算歪。"""
+        if self._splits_applied or self.tabs.currentIndex() != 0:
+            return
+        laid_out = self.main_splitter.isVisible() and self.main_splitter.width() > self.width() * 0.6
+        if not laid_out:
+            if attempt < 40:  # 还没排好版：稍等再试，最多等一秒多
+                QTimer.singleShot(30, lambda: self._apply_saved_splits(attempt + 1))
+            return
+        self._splits_applied = True
+        for splitter, key in ((self.main_splitter, "split_main"), (self.subtitle_splitter, "split_subtitles")):
+            sizes = [int(v) for v in self.cfg[key] if isinstance(v, (int, float)) and not isinstance(v, bool)]
+            if len(sizes) == splitter.count() and all(v > 0 for v in sizes):
+                splitter.setSizes(sizes)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self._apply_saved_splits)
+
+    def _window_state(self) -> dict:
+        state = {
+            "window_geometry": bytes(self.saveGeometry().toBase64()).decode("ascii"),
+            "window_maximized": self.isMaximized(),
+        }
+        # 「直播」页没显示出来的时候分隔条的尺寸读出来是 0，这时不能拿它覆盖之前记住的位置
+        # 另外，上次的位置还没恢复出来之前也不能保存，否则会把默认位置存进去
+        if self._splits_applied and self.tabs.currentIndex() == 0:
+            for splitter, key in ((self.main_splitter, "split_main"), (self.subtitle_splitter, "split_subtitles")):
+                sizes = splitter.sizes()
+                if sizes and all(size > 0 for size in sizes):
+                    state[key] = sizes
+        return state
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._changed()
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        self._changed()
 
     # ------------------------------------------------------------------ 顶部
     def _build_header(self) -> QHBoxLayout:
@@ -353,19 +409,22 @@ class MainWindow(QMainWindow):
         root.addWidget(control)
 
         # 字幕 + 弹幕
-        subtitles = QSplitter(Qt.Vertical)
+        subtitles = self.subtitle_splitter = QSplitter(Qt.Vertical)
         self.src_view, self.src_partial, top = self._subtitle_pane("你说的中文", "开始翻译后，你说的话会显示在这里")
         self.tgt_view, self.tgt_partial, below = self._subtitle_pane("观众听到的英文", "翻译出来的英文会显示在这里")
         subtitles.addWidget(top)
         subtitles.addWidget(below)
         subtitles.setChildrenCollapsible(False)
-        splitter = QSplitter(Qt.Horizontal)
+        splitter = self.main_splitter = QSplitter(Qt.Horizontal)
         splitter.addWidget(subtitles)
         splitter.addWidget(self._build_comment_pane())
         splitter.setChildrenCollapsible(False)
         splitter.setStretchFactor(0, 5)
         splitter.setStretchFactor(1, 6)
+        splitter.setSizes([540, 660])  # 默认左右差不多各一半，弹幕略宽
         root.addWidget(splitter, 1)
+        for bar in (splitter, subtitles):
+            bar.splitterMoved.connect(self._changed)  # 拖动分隔条后记住位置
         return page
 
     def _subtitle_pane(self, title: str, placeholder: str):
@@ -432,12 +491,25 @@ class MainWindow(QMainWindow):
         options = QHBoxLayout()
         self.only_questions = QCheckBox("只看提问")
         self.only_questions.toggled.connect(self._render_comments)
+        # 翻译服务的快捷选择，和「设置」页里的是同一个选项，改哪边都一样
+        self.quick_provider_box = QComboBox()
+        for key, name in comments.PROVIDERS:
+            self.quick_provider_box.addItem(name, key)
+        self.quick_provider_box.setCurrentIndex(max(0, self.quick_provider_box.findData(self.cfg["comment_provider"])))
+        self.quick_provider_box.setToolTip("弹幕用哪家服务翻译。各家要填的 Key 在「设置」页。")
+        self.quick_provider_box.activated.connect(self._quick_provider_chosen)
+        # 选项名字很长，不让它把弹幕区的最小宽度撑大，否则分隔条拖不动
+        self.quick_provider_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.quick_provider_box.setMinimumContentsLength(6)
         clear_subs = QPushButton("清空字幕")
         clear_subs.clicked.connect(self._clear_subtitles)
         clear_btn = QPushButton("清空弹幕")
         clear_btn.clicked.connect(self._clear_comments)
         options.addWidget(self.only_questions)
-        options.addStretch(1)
+        options.addSpacing(12)
+        options.addWidget(QLabel("翻译服务"))
+        options.addWidget(self.quick_provider_box, 1)
+        options.addSpacing(12)
         options.addWidget(clear_subs)
         options.addWidget(clear_btn)
         layout.addLayout(options)
@@ -858,7 +930,17 @@ class MainWindow(QMainWindow):
         self._show_provider_groups()
         return frame
 
+    def _quick_provider_chosen(self, *args) -> None:
+        index = self.provider_box.findData(self.quick_provider_box.currentData())
+        if index >= 0:
+            self.provider_box.setCurrentIndex(index)  # 会触发保存，并立即对正在连接的弹幕生效
+        self._autosave()
+
     def _show_provider_groups(self, *args) -> None:
+        quick = self.quick_provider_box
+        quick.blockSignals(True)
+        quick.setCurrentIndex(max(0, quick.findData(self.provider_box.currentData())))
+        quick.blockSignals(False)
         chosen = {self.provider_box.currentData(), self.fallback_box.currentData()}
         for key, box in self.provider_groups.items():
             box.setVisible(key in chosen)
@@ -1005,7 +1087,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ 保存与应用
     def _changed(self, *args) -> None:
         """任何输入变化都走这里：稍等片刻（等用户打完字）再自动保存。"""
-        if self._loading:
+        if getattr(self, "_loading", True):
             return
         self._save_timer.start(500)
 
@@ -1044,6 +1126,7 @@ class MainWindow(QMainWindow):
         cfg["baidu_app_id"] = self.baidu_id_edit.text().strip()
         cfg["baidu_secret"] = self.baidu_secret_edit.text().strip()
         cfg["auto_check_update"] = self.auto_update_box.isChecked()
+        cfg.update(self._window_state())
         cfg["passthrough_hotkey"] = self.hotkey_box.currentText()
         cfg["voice_target_model"] = self.voice_target_edit.text().strip()
         cfg["price_in"] = self._number(self.price_in_edit.text())
