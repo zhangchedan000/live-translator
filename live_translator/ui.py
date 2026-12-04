@@ -49,7 +49,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_TITLE, VERSION, audio, comments, config, hotkeys, protocol, theme, voice_enroll
+from . import APP_TITLE, VERSION, audio, comments, config, hotkeys, protocol, theme, updater, voice_enroll
 from .engine import CommentEngine, Engine, Preview, Recorder
 
 MODELS = [
@@ -119,6 +119,15 @@ def clock(seconds: float) -> str:
     return f"{total // 3600:02d}:{total % 3600 // 60:02d}:{total % 60:02d}"
 
 
+class _UpdateSignals(QObject):
+    """检查更新和下载都要联网，放到后台线程做。"""
+
+    checked = Signal(object, str, bool)  # (找到的版本或 None, 报错, 是不是用户手动点的)
+    progress = Signal(int, int)  # (已下载字节, 总字节)
+    downloaded = Signal(str)  # 安装包路径
+    failed = Signal(str)
+
+
 class _Tester(QObject):
     """「测试翻译」要联网，放到后台线程做。"""
 
@@ -157,6 +166,13 @@ class MainWindow(QMainWindow):
         self._enroller.failed.connect(self._on_voice_failed)
         self._tester = _Tester(self)
         self._tester.done.connect(self._on_test_done)
+        self._update = _UpdateSignals(self)
+        self._update.checked.connect(self._on_update_checked)
+        self._update.progress.connect(self._on_update_progress)
+        self._update.downloaded.connect(self._on_update_downloaded)
+        self._update.failed.connect(self._on_update_failed)
+        self._release = None  # 查到的新版本
+        self._updating = False
         self._recording = None  # (单声道数组, 采样率)
         self._usage = (0.0, 0.0)
         self.comment_engine = CommentEngine(self)
@@ -205,6 +221,9 @@ class MainWindow(QMainWindow):
         self._loading = False
         if not self.cfg["api_key"] or not self.cfg["workspace_id"]:
             self.tabs.setCurrentIndex(3)
+        # 启动后悄悄查一次更新（开发版没有版本号，不查）
+        if self.cfg["auto_check_update"] and updater.parse_version(VERSION):
+            QTimer.singleShot(2500, lambda: self._check_update(manual=False))
 
     # ------------------------------------------------------------------ 顶部
     def _build_header(self) -> QHBoxLayout:
@@ -222,8 +241,14 @@ class MainWindow(QMainWindow):
         row.addWidget(title)
         row.addWidget(version, 0, Qt.AlignBottom)
         row.addStretch(1)
+        self.update_btn = QPushButton("")
+        self.update_btn.setObjectName("bannerButton")
+        self.update_btn.setCursor(Qt.PointingHandCursor)
+        self.update_btn.clicked.connect(self._start_update)
+        self.update_btn.hide()
         row.addWidget(self.saved_label)
         row.addSpacing(8)
+        row.addWidget(self.update_btn)
         row.addWidget(self.voice_pill)
         row.addWidget(self.comment_pill)
         return row
@@ -675,6 +700,33 @@ class MainWindow(QMainWindow):
         for edit in (self.price_in_edit, self.price_out_edit, self.voice_target_edit):
             edit.textChanged.connect(self._changed)
 
+        frame, layout = make_card("版本与更新")
+        update_row = QHBoxLayout()
+        self.version_label = QLabel(f"当前版本：{VERSION}")
+        self.check_update_btn = QPushButton("检查更新")
+        self.check_update_btn.clicked.connect(lambda: self._check_update(manual=True))
+        self.install_update_btn = QPushButton("下载并安装")
+        self.install_update_btn.setObjectName("accent")
+        self.install_update_btn.clicked.connect(self._start_update)
+        self.install_update_btn.hide()
+        self.auto_update_box = QCheckBox("启动时自动检查更新")
+        self.auto_update_box.setChecked(self.cfg["auto_check_update"])
+        self.auto_update_box.toggled.connect(self._changed)
+        update_row.addWidget(self.version_label)
+        update_row.addWidget(self.check_update_btn)
+        update_row.addWidget(self.install_update_btn)
+        update_row.addStretch(1)
+        update_row.addWidget(self.auto_update_box)
+        layout.addLayout(update_row)
+        self.update_progress = QProgressBar()
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setTextVisible(False)
+        self.update_progress.hide()
+        layout.addWidget(self.update_progress)
+        self.update_status = muted("更新时会下载安装包并覆盖安装，装完自动重新打开。设置、术语表和日志都会保留。")
+        layout.addWidget(self.update_status)
+        root.addWidget(frame)
+
         frame, layout = make_card("文件")
         row = QHBoxLayout()
         log_btn = QPushButton("打开日志文件夹")
@@ -848,6 +900,108 @@ class MainWindow(QMainWindow):
         self.test_status.setStyleSheet(f"color:{color};")
         self.test_status.setText(text)
 
+    # ------------------------------------------------------------------ 更新
+    def _set_update_status(self, text: str, state: str = "idle") -> None:
+        self.update_status.setStyleSheet(f"color:{theme.STATE_COLORS.get(state, theme.MUTED)};")
+        self.update_status.setText(text)
+
+    def _check_update(self, manual: bool) -> None:
+        if self._updating:
+            return
+        if manual:
+            self.check_update_btn.setEnabled(False)
+            self._set_update_status("正在检查更新…", "connecting")
+
+        def work() -> None:
+            try:
+                self._update.checked.emit(updater.fetch_latest(), "", manual)
+            except updater.UpdateError as exc:
+                self._update.checked.emit(None, str(exc), manual)
+            except Exception as exc:
+                self._update.checked.emit(None, f"检查更新失败：{type(exc).__name__}: {exc}", manual)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_update_checked(self, release, error: str, manual: bool) -> None:
+        self.check_update_btn.setEnabled(True)
+        if release is None:
+            if manual:  # 自动检查失败不打扰用户
+                self._set_update_status(error, "fatal")
+            return
+        if updater.is_newer(release.version, VERSION):
+            self._release = release
+            size = f"（约 {release.size / 1048576:.0f} MB）" if release.size else ""
+            self._set_update_status(f"发现新版本 {release.version}{size}，当前是 {VERSION}。", "warning")
+            self.install_update_btn.setText(f"下载并安装 {release.version}")
+            self.install_update_btn.show()
+            self.update_btn.setText(f"有新版本 {release.version} · 点击更新")
+            self.update_btn.show()
+        else:
+            self._release = None
+            self.install_update_btn.hide()
+            self.update_btn.hide()
+            if manual:
+                if updater.parse_version(VERSION) is None:
+                    self._set_update_status(f"当前是开发版，没有版本号。最新发布的版本是 {release.version}。")
+                else:
+                    self._set_update_status(f"已经是最新版本（{VERSION}）。", "live")
+
+    def _start_update(self) -> None:
+        release = self._release
+        if release is None or self._updating:
+            return
+        if self.engine.is_running() or self.comment_engine.is_running():
+            answer = QMessageBox.question(
+                self, APP_TITLE, "更新时软件会关闭并重新打开，正在进行的翻译和弹幕会中断。\n现在就更新吗？"
+            )
+            if answer != QMessageBox.Yes:
+                return
+        self._updating = True
+        self.tabs.setCurrentIndex(3)
+        self.install_update_btn.setEnabled(False)
+        self.check_update_btn.setEnabled(False)
+        self.update_btn.setEnabled(False)
+        self.update_progress.setValue(0)
+        self.update_progress.show()
+        self._set_update_status(f"正在下载 {release.version}…", "connecting")
+
+        def work() -> None:
+            try:
+                path = updater.download(release, progress=self._update.progress.emit)
+                self._update.downloaded.emit(str(path))
+            except updater.UpdateError as exc:
+                self._update.failed.emit(str(exc))
+            except Exception as exc:
+                self._update.failed.emit(f"下载更新时出现意外错误：{type(exc).__name__}: {exc}")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_update_progress(self, received: int, total: int) -> None:
+        if total > 0:
+            self.update_progress.setValue(min(100, int(received * 100 / total)))
+            self._set_update_status(
+                f"正在下载… {received / 1048576:.1f} / {total / 1048576:.1f} MB", "connecting"
+            )
+
+    def _on_update_failed(self, message: str) -> None:
+        self._updating = False
+        self.update_progress.hide()
+        self.install_update_btn.setEnabled(True)
+        self.check_update_btn.setEnabled(True)
+        self.update_btn.setEnabled(True)
+        self._set_update_status(message + f" 也可以到发布页手动下载：{updater.RELEASES_PAGE}", "fatal")
+
+    def _on_update_downloaded(self, path: str) -> None:
+        self.update_progress.setValue(100)
+        self._set_update_status("下载完成，校验通过。正在启动安装，软件马上会关闭并自动重新打开…", "live")
+        try:
+            updater.launch_installer(path)
+        except updater.UpdateError as exc:
+            self._on_update_failed(str(exc))
+            return
+        self.close()
+        QApplication.instance().quit()
+
     # ------------------------------------------------------------------ 保存与应用
     def _changed(self, *args) -> None:
         """任何输入变化都走这里：稍等片刻（等用户打完字）再自动保存。"""
@@ -889,6 +1043,7 @@ class MainWindow(QMainWindow):
         cfg["tencent_region"] = self.tencent_region_box.currentText().strip() or "ap-guangzhou"
         cfg["baidu_app_id"] = self.baidu_id_edit.text().strip()
         cfg["baidu_secret"] = self.baidu_secret_edit.text().strip()
+        cfg["auto_check_update"] = self.auto_update_box.isChecked()
         cfg["passthrough_hotkey"] = self.hotkey_box.currentText()
         cfg["voice_target_model"] = self.voice_target_edit.text().strip()
         cfg["price_in"] = self._number(self.price_in_edit.text())

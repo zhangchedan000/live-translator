@@ -49,6 +49,7 @@ DEFAULTS: dict = {
     "passthrough_hotkey": "F9",
     "voice_target_model": "",  # 创建音色时的"适用模型"，留空 = 用语音翻译模型
     "voice_endpoint_override": "",  # 一般留空
+    "auto_check_update": True,
     "price_in": 0.0,  # 元 / 百万 token，0 = 按地域自动
     "price_out": 0.0,
 }

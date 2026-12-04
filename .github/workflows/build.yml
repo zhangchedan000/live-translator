@@ -29,7 +29,7 @@ jobs:
 
       - name: 写入版本号
         shell: bash
-        run: echo "VERSION = \"v0.6.${{ github.run_number }}\"" > live_translator/_build.py
+        run: echo "VERSION = \"v0.7.${{ github.run_number }}\"" > live_translator/_build.py
 
       - name: 打包
         run: >
@@ -50,10 +50,46 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path dist\LiveTranslator -DestinationPath LiveTranslator-win64.zip
 
+      - name: 下载安装界面的中文语言文件（失败就用英文界面，不影响安装包）
+        continue-on-error: true
+        shell: pwsh
+        run: Invoke-WebRequest -Uri "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/ChineseSimplified.isl" -OutFile ChineseSimplified.isl
+
+      - name: 制作安装包
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DAppVersion=0.7.${{ github.run_number }}" installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-Item LiveTranslator-Setup.exe | Select-Object Name, Length
+
+      - name: 测试安装包（安装 → 覆盖安装 → 运行自检 → 卸载）
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "lt-install"
+          foreach ($round in 1, 2) {
+            $p = Start-Process -FilePath ".\LiveTranslator-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$dir`"" -Wait -PassThru
+            Write-Host "第 $round 次安装，退出码 $($p.ExitCode)"
+            if ($p.ExitCode -ne 0) { exit 1 }
+          }
+          $exe = Join-Path $dir "LiveTranslator.exe"
+          if (-not (Test-Path $exe)) { Write-Host "安装后找不到程序"; exit 1 }
+          $report = Join-Path $env:RUNNER_TEMP "installed-selftest.txt"
+          $p = Start-Process -FilePath $exe -ArgumentList "--selftest", "`"$report`"" -Wait -PassThru
+          if (Test-Path $report) { Get-Content $report }
+          if ($p.ExitCode -ne 0) { exit 1 }
+          Start-Process -FilePath (Join-Path $dir "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+          for ($i = 0; $i -lt 30 -and (Test-Path $exe); $i++) { Start-Sleep -Seconds 1 }
+          if (Test-Path $exe) { Write-Host "卸载后程序还在"; exit 1 }
+          Write-Host "安装、覆盖安装、自检、卸载都通过"
+
       - uses: actions/upload-artifact@v4
         with:
           name: LiveTranslator-win64
-          path: LiveTranslator-win64.zip
+          path: |
+            LiveTranslator-Setup.exe
+            LiveTranslator-win64.zip
 
       - name: 发布
         if: github.ref == 'refs/heads/main'
@@ -61,7 +97,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.6.${{ github.run_number }}" LiveTranslator-win64.zip \
+          gh release create "v0.7.${{ github.run_number }}" LiveTranslator-Setup.exe LiveTranslator-win64.zip \
             --target "${{ github.sha }}" \
-            --title "直播同传 v0.6.${{ github.run_number }}" \
-            --notes "下载 LiveTranslator-win64.zip，解压后双击 LiveTranslator.exe 运行。使用方法见仓库首页的说明。"
+            --title "直播同传 v0.7.${{ github.run_number }}" \
+            --notes "下载 LiveTranslator-Setup.exe 安装（推荐，之后可以在软件里直接更新）。也可以下载 LiveTranslator-win64.zip，解压后双击 LiveTranslator.exe 免安装运行。使用方法见仓库首页的说明。"
